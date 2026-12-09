@@ -149,7 +149,7 @@ itself precisely so that ordering is testable.
 
 The config is loaded once by `run()` **before dispatch**, so a malformed
 file fails every command including `about` and `update`, which read none of
-the eleven keys: the file being broken is a fact about the installation rather
+the thirteen keys: the file being broken is a fact about the installation rather
 than about one command, and reporting it from whichever command the operator
 runs first is the shortest path to fixing it. That failure prints directly
 and does **not** go through `exit_for_api`, whose `--stack` hint would point
@@ -1387,7 +1387,7 @@ are pure and take every input as a parameter, so the whole surface is
 testable with no environment races and no files on disk; `load` is the only
 function here that touches a filesystem.
 
-The file carries exactly the eleven settings that already have `$TEKOPS_*`
+The file carries exactly the thirteen settings that already have `$TEKOPS_*`
 variables, and nothing else. Every key is a variable is a flag, which is
 the one sentence that makes the feature explainable. Per-command defaults
 (`lines`, `json`) are deliberately absent: they have no variable, so they
@@ -1420,6 +1420,9 @@ pins that the key keeps parsing; `cli.rs`'s
 meaning it resolves to now. `doctor`'s "metrics layout" check (see the
 `doctor.rs` entry) is what catches an operator who set this key under its
 old meaning and never moved it.
+
+`tz` made eleven, and the execution client's log source made thirteen
+(`el_container`, `el_logs_file`), named to match the `vc` pair beside them.
 
 **`tz` is the one key `parse` does not fully check.** It stays a `String`,
 because resolving a zone name reads the host's tzdb and `parse` is pure, so

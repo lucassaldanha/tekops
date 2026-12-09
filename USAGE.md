@@ -887,7 +887,7 @@ config file, so it survives a new shell and can be copied to a second node.
 or `$XDG_CONFIG_HOME/tekops/config.toml` when that variable is set. An absent
 file is not an error, and neither is an absent `$HOME`.
 
-`config.example.toml` ships in the release tarball and documents all eleven
+`config.example.toml` ships in the release tarball and documents all thirteen
 keys. Its keys are commented out, so copying it verbatim changes nothing -
 uncomment only the lines you want. Be deliberate about `stack` in particular:
 uncommenting it changes every default port at once.
@@ -903,6 +903,8 @@ uncommenting it changes every default port at once.
 | `logs_file`     | `$TEKOPS_LOGS_FILE`     | Beacon node's log file to tail          |
 | `vc_container`  | `$TEKOPS_VC_CONTAINER`  | Validator client's container            |
 | `vc_logs_file`  | `$TEKOPS_VC_LOGS_FILE`  | Validator client's log file             |
+| `el_container`  | `$TEKOPS_EL_CONTAINER`  | Execution client's container            |
+| `el_logs_file`  | `$TEKOPS_EL_LOGS_FILE`  | Execution client's log file             |
 | `data_dir`      | `$TEKOPS_DATA_DIR`      | Filesystem `doctor` checks for space    |
 | `tz`            | `$TEKOPS_TZ`           | Zone `logs` shows timestamps in         |
 

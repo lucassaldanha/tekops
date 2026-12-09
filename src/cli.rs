@@ -306,7 +306,7 @@ pub fn run() -> ExitCode {
     // a broken file is reported by whichever command the operator runs first.
     // "The config file is broken" is a fact about the installation rather than
     // about one command, so `about` and `update` fail on it too even though
-    // neither reads any of the six keys. The alternative, loading lazily per
+    // neither reads any of the thirteen keys. The alternative, loading lazily per
     // command, makes the same typo invisible until it is maximally confusing.
     //
     // This does not go through `exit_for_api`: its `--stack` hint points at

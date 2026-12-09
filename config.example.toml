@@ -60,6 +60,15 @@
 # Only reached when `vc_container` above is unset.  ($TEKOPS_VC_LOGS_FILE)
 #vc_logs_file = "/var/log/teku/validator.log"
 
+# Docker container the execution client logs to, so `tekops logs` shows its
+# log beside Teku's. Nothing detects it and there is no default, so set this
+# (or el_logs_file) to see it at all.  ($TEKOPS_EL_CONTAINER)
+#el_container = "eth-docker-execution-1"
+
+# Log file the execution client writes. Besu writes none unless configured
+# to. Only reached when `el_container` above is unset.  ($TEKOPS_EL_LOGS_FILE)
+#el_logs_file = "/var/log/besu/besu.log"
+
 # Filesystem `tekops doctor` checks for free space. On a Docker stack the
 # container's own mounts answer this, so set it only to override them.
 # ($TEKOPS_DATA_DIR)

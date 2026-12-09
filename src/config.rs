@@ -5,7 +5,7 @@
 //! testable with no environment races and no files on disk; `load` is the only
 //! function here that touches a filesystem.
 //!
-//! The file carries exactly the eleven settings that already have `$TEKOPS_*`
+//! The file carries exactly the thirteen settings that already have `$TEKOPS_*`
 //! variables, and nothing else. Every key is a variable is a flag, which is
 //! the one sentence that makes the feature explainable. Per-command defaults
 //! (`lines`, `json`) are deliberately absent: they have no variable, so they
@@ -69,6 +69,14 @@ pub struct Config {
     /// an all-in-one node is the same container and the same file.
     pub vc_container: Option<String>,
     pub vc_logs_file: Option<PathBuf>,
+    /// The execution client's log source, for `tekops logs`.
+    ///
+    /// Nothing detects an EL container and there is no default path - Besu
+    /// writes no log file unless told to - so these two are the only ambient
+    /// way to name one. `el_container` comes first because Besu logs to
+    /// stdout by default, so most Docker deployments have no file to point at.
+    pub el_container: Option<String>,
+    pub el_logs_file: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     /// The zone `tekops logs` renders timestamps in: `local` or an IANA name.
     ///
@@ -261,6 +269,26 @@ data_dir = "/var/lib/teku"
         assert_eq!(
             cfg.vc_logs_file,
             Some(PathBuf::from("/var/log/teku/validator.log"))
+        );
+    }
+
+    /// The execution client's log source. No detection and no default sits
+    /// behind these, so on a node with an EL they are how `tekops logs`
+    /// finds it.
+    #[test]
+    fn the_execution_client_log_source_keys_parse() {
+        let cfg = parse(
+            r#"
+                el_container = "eth-docker-execution-1"
+                el_logs_file = "/var/log/besu/besu.log"
+            "#,
+            Path::new("/x/config.toml"),
+        )
+        .unwrap();
+        assert_eq!(cfg.el_container.as_deref(), Some("eth-docker-execution-1"));
+        assert_eq!(
+            cfg.el_logs_file,
+            Some(PathBuf::from("/var/log/besu/besu.log"))
         );
     }
 
@@ -504,6 +532,8 @@ data_dir = "/var/lib/teku"
             logs_file: Some(PathBuf::from("/a")),
             vc_container: Some("vc".into()),
             vc_logs_file: Some(PathBuf::from("/vc")),
+            el_container: Some("el".into()),
+            el_logs_file: Some(PathBuf::from("/el")),
             data_dir: Some(PathBuf::from("/b")),
             tz: Some("local".into()),
         };
