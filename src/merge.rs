@@ -1,4 +1,4 @@
-//! Ordering two log sources into one timeline.
+//! Ordering several log sources into one timeline.
 //!
 //! Pure: no threads, no IO and no clock of its own - every instant arrives as
 //! a parameter. The same split `stack::detect_stack` and `logs::producer_argv`
@@ -26,19 +26,21 @@ pub const MERGE_WINDOW: Duration = Duration::from_millis(250);
 /// Which process a record came from.
 ///
 /// No `#[allow(dead_code)]` here: `resolve_log_sources`'s rule 3 pattern-matches
-/// both variants (`Some(Source::Bn) => ...`, `Some(Source::Vc) => ...` on
-/// `inputs.select`), which is reachable from `main` via `run_logs`, and a
-/// pattern match on a variant counts as a use.
+/// every variant (`Some(Source::Bn) => ...` and so on, on `inputs.select`),
+/// which is reachable from `main` via `run_logs`, and a pattern match on a
+/// variant counts as a use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     Bn,
     Vc,
+    /// The execution client.
+    El,
 }
 
 impl Source {
-    /// The tag printed at the head of the line. Matches the `bn`/`vc`
-    /// vocabulary of `--bn-metric-url` and `--vc-metric-url`, so the operator
-    /// reads the same two words everywhere.
+    /// The tag printed at the head of the line. Matches the `bn`/`vc`/`el`
+    /// vocabulary of `--bn-metric-url`, `--vc-metric-url` and `--el`, so the
+    /// operator reads the same words everywhere.
     ///
     /// No `#[allow(dead_code)]` here: `cli.rs::check_selection` calls this to
     /// build its error message, and that path is reachable from `main`.
@@ -46,6 +48,7 @@ impl Source {
         match self {
             Source::Bn => "bn",
             Source::Vc => "vc",
+            Source::El => "el",
         }
     }
 }
@@ -430,7 +433,7 @@ impl Merger {
         self.check_skew();
     }
 
-    /// Notices, once, that the two sources are not stamping the same clock.
+    /// Notices, once, that two sources are not stamping the same clock.
     ///
     /// **This reports; it does not correct.** The timestamps a process writes
     /// are what the merge is ordered by, and tekops takes them at face value:
@@ -453,36 +456,38 @@ impl Merger {
             return;
         }
 
-        let mut known = Vec::with_capacity(self.sources.len());
-        for offset in &self.offsets {
-            match offset {
-                Some(o) => known.push(*o),
-                // A source with nothing to say yet cannot be compared to one
-                // that has spoken, so there is nothing to judge until it does.
-                None => return,
-            }
+        // Only the sources that have spoken are judged. A source with no
+        // stamp yet - or ever, like an execution client whose layout is not
+        // parsed - cannot be compared, but it must not stop the others being.
+        let known: Vec<(Source, i64)> = self
+            .sources
+            .iter()
+            .zip(&self.offsets)
+            .filter_map(|(s, o)| o.map(|o| (*s, o)))
+            .collect();
+        if known.len() < 2 {
+            return;
         }
 
-        let base = *known.iter().min().expect("at least two sources");
-        let Some(zone) = as_zone_offset(*known.iter().max().expect("at least two sources") - base)
-        else {
+        // The source with the smallest offset stamps times furthest ahead of
+        // this host's clock: the offset is what would have to be *added* to a
+        // source's stamps to land on that clock. The one with the largest is
+        // furthest behind. Ties go to the source declared first.
+        let ahead = *known
+            .iter()
+            .min_by_key(|(_, o)| *o)
+            .expect("at least two sources");
+        let behind = *known
+            .iter()
+            .rev()
+            .max_by_key(|(_, o)| *o)
+            .expect("at least two sources");
+        let Some(zone) = as_zone_offset(behind.1 - ahead.1) else {
             return;
         };
         self.skew_judged = true;
 
-        // The source at `base` has the smallest offset, which means it stamps
-        // times furthest ahead of this host's clock: the offset is what would
-        // have to be *added* to a source's stamps to land on that clock.
-        let ahead = self.sources[self
-            .offsets
-            .iter()
-            .position(|o| *o == Some(base))
-            .expect("base came from these offsets")];
-        let behind = self.sources[self
-            .offsets
-            .iter()
-            .position(|o| *o != Some(base))
-            .expect("the spread is non-zero, so some source differs")];
+        let (ahead, behind) = (ahead.0, behind.0);
         self.skew_note = Some(format!(
             "{} stamps its log {} ahead of {}, so the two are interleaved by times \
              that do not mean the same thing - set both processes to log UTC \
@@ -796,6 +801,44 @@ mod tests {
             m.offset_ms(Source::Bn),
             Some(0),
             "the live sample is smaller and wins"
+        );
+    }
+
+    /// A third source that never yields a stamp - an execution client whose
+    /// layout tekops does not parse - must not switch the note off for the
+    /// two that do. The sources that have spoken are the ones judged.
+    #[test]
+    fn a_never_stamped_source_does_not_silence_the_skew_note() {
+        let t0 = Instant::now();
+        let mut m = Merger::new(
+            vec![Source::Bn, Source::Vc, Source::El],
+            Duration::from_millis(250),
+            t0,
+            ms(12, 0, 0),
+        );
+
+        m.push_line(
+            Source::El,
+            "INFO [09-17|12:00:00.000] geth line",
+            t0,
+            ms(11, 59, 57),
+        );
+        m.push_line(Source::Bn, &on(17, 23, 59, 58, "bn"), t0, ms(11, 59, 58));
+        m.push_line(Source::Vc, &on(17, 11, 59, 59, "vc"), t0, ms(11, 59, 59));
+        m.push_line(
+            Source::El,
+            "INFO [09-17|12:00:01.000] geth line",
+            t0,
+            ms(12, 0, 0),
+        );
+
+        let note = m
+            .take_skew_note()
+            .expect("bn and vc disagree by a zone, whatever el does");
+        assert!(note.contains("12h"), "{note}");
+        assert!(
+            note.starts_with("bn stamps") && note.contains("ahead of vc,"),
+            "the note names the two that disagree, not the silent one: {note}"
         );
     }
 

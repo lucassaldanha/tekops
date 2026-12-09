@@ -165,6 +165,7 @@ pub enum LogTarget {
 pub struct LogSources {
     pub bn: Option<LogTarget>,
     pub vc: Option<LogTarget>,
+    pub el: Option<LogTarget>,
 }
 
 impl LogSources {
@@ -178,6 +179,9 @@ impl LogSources {
         if self.vc.is_some() {
             out.push(Source::Vc);
         }
+        if self.el.is_some() {
+            out.push(Source::El);
+        }
         out
     }
 }
@@ -187,6 +191,8 @@ impl LogSources {
 /// A struct rather than fifteen positional parameters, and every field
 /// arrives as a value rather than being read here, so the whole precedence
 /// ladder is testable with no environment races and no Docker installed.
+// The el fields are read once the slot resolves; remove with that change.
+#[allow(dead_code)]
 pub struct SourceInputs {
     pub path: Option<PathBuf>,
     pub container_flag: Option<String>,
@@ -200,6 +206,12 @@ pub struct SourceInputs {
     pub logs_file_cfg: Option<PathBuf>,
     pub vc_container_cfg: Option<String>,
     pub vc_logs_file_cfg: Option<PathBuf>,
+    pub el_container_flag: Option<String>,
+    pub el_logs_file_flag: Option<PathBuf>,
+    pub el_container_env: Option<String>,
+    pub el_logs_file_env: Option<String>,
+    pub el_container_cfg: Option<String>,
+    pub el_logs_file_cfg: Option<PathBuf>,
     pub detected_bn: Option<String>,
     pub detected_vc: Option<String>,
     /// Whether `DEFAULT_TEKU_LOG` exists on this host. Read by the caller
@@ -327,10 +339,14 @@ pub fn resolve_log_sources(inputs: SourceInputs) -> LogSources {
     match inputs.select {
         Some(Source::Bn) => vc = None,
         Some(Source::Vc) => bn = None,
+        Some(Source::El) => {
+            bn = None;
+            vc = None;
+        }
         None => {}
     }
 
-    LogSources { bn, vc }
+    LogSources { bn, vc, el: None }
 }
 
 /// The first target present, tier by tier, container before file within a
@@ -477,6 +493,7 @@ pub(crate) fn slot_target(sources: &LogSources, source: Source) -> Option<&LogTa
     match source {
         Source::Bn => sources.bn.as_ref(),
         Source::Vc => sources.vc.as_ref(),
+        Source::El => sources.el.as_ref(),
     }
 }
 
@@ -944,6 +961,36 @@ mod tests {
         assert!(lines[2].starts_with("[vc] "), "{:?}", lines[2]);
     }
 
+    /// The third slot tags the same way: `[el]`, beside `[bn]` and `[vc]`.
+    #[test]
+    fn three_sources_tag_each_line_with_its_own_slot() {
+        let out = emit(
+            vec![
+                record(
+                    Source::Bn,
+                    0,
+                    vec!["2026-09-14 01:16:54.217 INFO  - bn".to_string()],
+                ),
+                record(
+                    Source::Vc,
+                    1,
+                    vec!["2026-09-14 01:16:54.218 INFO  - vc".to_string()],
+                ),
+                record(
+                    Source::El,
+                    2,
+                    vec!["2026-09-14 01:16:54.219 INFO  - el".to_string()],
+                ),
+            ],
+            &[Source::Bn, Source::Vc, Source::El],
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("[bn] "), "{:?}", lines[0]);
+        assert!(lines[1].starts_with("[vc] "), "{:?}", lines[1]);
+        assert!(lines[2].starts_with("[el] "), "{:?}", lines[2]);
+    }
+
     #[test]
     fn stops_emitting_once_the_buffer_cap_is_reached() {
         let mut out = Vec::new();
@@ -1259,6 +1306,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(missing)),
             vc: None,
+            el: None,
         };
         let code = run_logs(sources, 500, None);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
@@ -1269,6 +1317,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::Container("bn-c".into())),
             vc: Some(LogTarget::Container("vc-c".into())),
+            el: None,
         };
         assert_eq!(
             slot_target(&sources, Source::Bn),
@@ -1291,6 +1340,7 @@ mod tests {
         let sources = LogSources {
             bn: None,
             vc: Some(LogTarget::Container("rocketpool_validator".into())),
+            el: None,
         };
         assert_eq!(sources.active(), vec![Source::Vc]);
         assert_eq!(
@@ -1305,7 +1355,11 @@ mod tests {
     /// rejects first with a message naming the slot.
     #[test]
     fn run_logs_fails_when_no_source_resolved() {
-        let sources = LogSources { bn: None, vc: None };
+        let sources = LogSources {
+            bn: None,
+            vc: None,
+            el: None,
+        };
         let code = run_logs(sources, 500, None);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
@@ -1324,6 +1378,12 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: None,
             default_log_present: false,
@@ -1610,6 +1670,17 @@ mod tests {
             ..inputs()
         });
         assert_eq!(both.active(), vec![Source::Bn, Source::Vc]);
+
+        let all = LogSources {
+            bn: Some(LogTarget::Container("c".into())),
+            vc: Some(LogTarget::Container("v".into())),
+            el: Some(LogTarget::Container("e".into())),
+        };
+        assert_eq!(
+            all.active(),
+            vec![Source::Bn, Source::Vc, Source::El],
+            "el last, so it loses a tie on equal stamps"
+        );
 
         let one = resolve_log_sources(SourceInputs {
             container_flag: Some("c".into()),

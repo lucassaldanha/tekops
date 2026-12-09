@@ -395,6 +395,12 @@ pub fn run() -> ExitCode {
                 logs_file_cfg: cfg.logs_file.clone(),
                 vc_container_cfg: cfg.vc_container.clone(),
                 vc_logs_file_cfg: cfg.vc_logs_file.clone(),
+                el_container_flag: None,
+                el_logs_file_flag: None,
+                el_container_env: None,
+                el_logs_file_env: None,
+                el_container_cfg: None,
+                el_logs_file_cfg: None,
                 detected_bn,
                 detected_vc,
                 default_log_present: default_teku_log_present(),
@@ -480,6 +486,12 @@ pub fn run() -> ExitCode {
                 logs_file_cfg: cfg.logs_file.clone(),
                 vc_container_cfg: cfg.vc_container.clone(),
                 vc_logs_file_cfg: cfg.vc_logs_file.clone(),
+                el_container_flag: None,
+                el_logs_file_flag: None,
+                el_container_env: None,
+                el_logs_file_env: None,
+                el_container_cfg: None,
+                el_logs_file_cfg: None,
                 detected_bn: detected.as_ref().map(|(_, name)| name.clone()),
                 detected_vc: detected_vc.map(|(_, name)| name),
                 default_log_present: default_teku_log_present(),
@@ -1135,6 +1147,7 @@ fn check_selection(
     let missing = match select {
         Some(Source::Bn) => sources.bn.is_none(),
         Some(Source::Vc) => sources.vc.is_none(),
+        Some(Source::El) => sources.el.is_none(),
         None => false,
     };
     if missing {
@@ -1147,6 +1160,7 @@ fn check_selection(
         let hint = match select {
             Some(Source::Bn) => "name one with --container or a path argument",
             Some(Source::Vc) => "name one with --vc-container or --vc-logs-file",
+            Some(Source::El) => "name one with --el-container or --el-logs-file",
             None => unreachable!("missing is only set when a slot was selected"),
         };
         return Err(format!("no {tag} log source found; {hint}"));
@@ -3056,6 +3070,7 @@ mod tests {
         let bn_only = crate::logs::LogSources {
             bn: Some(crate::logs::LogTarget::Container("c".into())),
             vc: None,
+            el: None,
         };
         let err = check_selection(&bn_only, Some(Source::Vc)).unwrap_err();
         assert!(err.contains("vc"), "{err}");
@@ -3073,6 +3088,7 @@ mod tests {
         let vc_only = crate::logs::LogSources {
             bn: None,
             vc: Some(crate::logs::LogTarget::Container("v".into())),
+            el: None,
         };
         let err = check_selection(&vc_only, Some(Source::Bn)).unwrap_err();
         assert!(err.contains("bn"), "{err}");
@@ -3102,6 +3118,12 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: Some("rocketpool_validator".into()),
             // The validator-only host: no beacon node here, so nothing is at
@@ -3110,7 +3132,14 @@ mod tests {
             default_log_present: false,
             select: Some(Source::Bn),
         });
-        assert_eq!(sources, crate::logs::LogSources { bn: None, vc: None });
+        assert_eq!(
+            sources,
+            crate::logs::LogSources {
+                bn: None,
+                vc: None,
+                el: None,
+            }
+        );
 
         let err = check_selection(&sources, Some(Source::Bn)).unwrap_err();
         assert!(err.contains("bn"), "{err}");
@@ -3137,12 +3166,25 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: None,
             default_log_present: false,
             select: Some(Source::Vc),
         });
-        assert_eq!(sources, crate::logs::LogSources { bn: None, vc: None });
+        assert_eq!(
+            sources,
+            crate::logs::LogSources {
+                bn: None,
+                vc: None,
+                el: None,
+            }
+        );
 
         let err = check_selection(&sources, Some(Source::Vc)).unwrap_err();
         assert!(err.contains("vc"), "{err}");
