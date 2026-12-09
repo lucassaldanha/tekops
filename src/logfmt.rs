@@ -285,9 +285,8 @@ fn looks_like_timestamp(s: &str) -> bool {
 ///
 /// Three fields, not five: there is no thread and no class. Teku's five-field
 /// pipe-delimited `FILE_MESSAGE_FORMAT` belongs to the *file* appender and is
-/// deliberately not parsed here - no deployment this targets emits it, and Teku
-/// puts literal pipes inside its own messages (`Configuration | Network: hoodi`),
-/// so a pipe splitter would both miss every real line and mangle those.
+/// `parse_pipe`'s job. This comment once said no deployment emits it; a
+/// mainnet node writing it to its log file said otherwise.
 ///
 /// Splitting on the *first* `" - "` is what keeps a message containing one
 /// whole, since the header never contains a `" - "`. `%-5level` right-pads, so
@@ -309,6 +308,46 @@ fn parse_console(raw: &str) -> Option<Fields> {
         // The console layout has no throwable field. Log4j appends stack traces
         // as separate physical lines, which reach `format_log_line` on their own
         // and fall through to passthrough.
+        throwable: String::new(),
+    })
+}
+
+/// The five-field pipe layout, which Teku's file appender and Besu share:
+///
+/// ```text
+/// %d{yyyy-MM-dd HH:mm:ss.SSSZZZ} | %t | %-5level | %c{1} | %msg%n
+/// 2026-12-09 01:10:51.119+0000 | TimeTickTask | INFO  | teku-event-log | Slot Event ...
+/// ```
+///
+/// Sanitized before splitting, because Besu writes ANSI around every field and
+/// every separator even when its output is piped; stripping only the head
+/// would leave escapes inside the ` | ` it splits on.
+///
+/// Both clients put pipes in their own messages (Teku's `Configuration |
+/// Network: hoodi`, Besu's `FCU(VALID) | head: ...`), so only the first four
+/// separators split and the message keeps the rest. The guards are what stop
+/// this from claiming arbitrary text with enough pipes in it: the first field
+/// must be a dated timestamp and the third a level.
+fn parse_pipe(raw: &str) -> Option<Fields> {
+    let clean = sanitize(raw);
+    let mut fields = clean.splitn(5, " | ");
+    let (timestamp, thread, level, class, message) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?.trim_end(),
+        fields.next()?,
+        fields.next()?,
+    );
+    if !LEVELS.contains(&level) || !matches!(parse_timestamp(timestamp), Some(Stamp::Absolute(_))) {
+        return None;
+    }
+    Some(Fields {
+        timestamp: timestamp.to_string(),
+        level: level.to_string(),
+        // Same shape as JSON's, which carries the same two fields.
+        middle: format!("[{thread}] {class} "),
+        message: message.to_string(),
+        // Stack traces arrive as their own physical lines, as on the console.
         throwable: String::new(),
     })
 }
@@ -382,10 +421,12 @@ fn render(f: &Fields) -> String {
 /// passing the raw line through sanitized.
 ///
 /// JSON is attempted before the console layout because it is unambiguous: a
-/// line that parses as JSON is JSON. The console attempt is guarded by its two
-/// checks so it cannot claim arbitrary text, and anything neither parser
-/// accepts is still untrusted bytes headed for a terminal, so it gets the same
-/// sanitizing.
+/// line that parses as JSON is JSON. The console and pipe attempts are each
+/// guarded by a timestamp and a level check so neither can claim arbitrary
+/// text, and they cannot claim each other's lines: a console head has no
+/// ` | `, and a pipe head's level is not the word before a ` - `. Anything no
+/// parser accepts is still untrusted bytes headed for a terminal, so it gets
+/// the same sanitizing.
 ///
 /// With a `zone`, a parsed record's timestamp is rewritten into it (see
 /// `restamp`). A passthrough line is never touched: it has no timestamp field,
@@ -394,6 +435,8 @@ pub fn format_log_line(raw: &str, zone: Option<&DisplayZone>) -> String {
     let mut fields = if let Ok(value) = serde_json::from_str::<Value>(raw) {
         parse_json(&value)
     } else if let Some(fields) = parse_console(raw) {
+        fields
+    } else if let Some(fields) = parse_pipe(raw) {
         fields
     } else {
         return sanitize(raw);
@@ -404,9 +447,105 @@ pub fn format_log_line(raw: &str, zone: Option<&DisplayZone>) -> String {
     render(&fields)
 }
 
+/// Real pipe-layout lines, shared with `merge.rs`'s tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// Teku's file appender, copied off a mainnet node.
+    pub const TEKU_PIPE: &str = "2026-12-09 01:10:51.119+0000 | TimeTickTask | INFO  | teku-event-log | Slot Event  *** Slot: 15829552, Block: 784eae5601fe8ae1b1c54719d2a3120645a8b07b7dff74386180dae39ad6ddab, Justified: 494672, Finalized: 494671, Peers: 100";
+
+    /// Besu on the same node, logging to a file. Its message has pipes of its
+    /// own, unspaced (`)| 1754 tx`).
+    pub const BESU_IMPORTED: &str = "2026-12-09 01:13:37.005+0000 | engine-ordered-execution-0 | INFO  | EngineNewPayloadV4 | Imported #26,589,275  (c4e60.....ba81b)| 1754 tx (  7.5% parallel)| 16 ws|  1 blobs| 242.53 mwei bfee|  59,766,259 ( 99.6%) gas used| 183.6ms exec| 325.46 Mgas/s| 49 peers";
+
+    /// Besu again, with spaced ` | ` inside the message, which is the case a
+    /// naive split on every separator would mangle.
+    pub const BESU_FCU: &str = "2026-12-09 01:13:37.151+0000 | engine-ordered-execution-0 | INFO  | EngineForkchoiceUpdatedV3 | FCU(VALID) | head: c4e60.....ba81b | safe: 82c64.....94309 | finalized: 494c5.....9546d";
+
+    /// `hyperledger/besu:latest` under Docker with its output piped. Besu
+    /// writes ANSI even then, around every field and every separator. The
+    /// message starts on the next physical line.
+    pub const BESU_ANSI: &str = "\u{1b}[2m2026-12-09 01:14:27.752+0000\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[2mmain\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[33mWARN \u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[2mBesu\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[33m";
+
+    /// The line after a highlighted message in the same capture: Besu's
+    /// highlight wraps the newline, so the reset lands at the start of the
+    /// next physical line. A continuation, not a record.
+    pub const BESU_STRAY_RESET: &str = "\u{1b}[m--network=dev is no longer supported.";
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixtures::*;
     use super::*;
+
+    /// The bug that started this: Teku's file appender writes the pipe layout,
+    /// and it used to fall through to plain passthrough, uncoloured.
+    #[test]
+    fn teku_pipe_line_is_coloured_by_level() {
+        let out = format_log_line(TEKU_PIPE, None);
+        assert_eq!(
+            out,
+            "\u{1b}[32m2026-12-09 01:10:51.119+0000 INFO [TimeTickTask] teku-event-log - Slot Event  *** Slot: 15829552, Block: 784eae5601fe8ae1b1c54719d2a3120645a8b07b7dff74386180dae39ad6ddab, Justified: 494672, Finalized: 494671, Peers: 100\u{1b}[0m"
+        );
+    }
+
+    /// Only the first four separators split; the message keeps its own pipes,
+    /// spaced or not.
+    #[test]
+    fn besu_pipe_messages_keep_their_own_pipes() {
+        let out = format_log_line(BESU_IMPORTED, None);
+        assert!(
+            out.contains("INFO [engine-ordered-execution-0] EngineNewPayloadV4 - Imported #26,589,275  (c4e60.....ba81b)| 1754 tx"),
+            "{out:?}"
+        );
+        let out = format_log_line(BESU_FCU, None);
+        assert!(
+            out.contains("EngineForkchoiceUpdatedV3 - FCU(VALID) | head: c4e60.....ba81b | safe: 82c64.....94309 | finalized: 494c5.....9546d"),
+            "{out:?}"
+        );
+    }
+
+    /// Besu's own escapes, separators included, are gone before splitting, and
+    /// the line takes tekops's colour for its level.
+    #[test]
+    fn besu_ansi_line_parses_after_sanitizing() {
+        let out = format_log_line(BESU_ANSI, None);
+        assert_eq!(
+            out,
+            "\u{1b}[33m2026-12-09 01:14:27.752+0000 WARN [main] Besu - \u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn a_stray_reset_continuation_passes_through_clean() {
+        assert_eq!(
+            format_log_line(BESU_STRAY_RESET, None),
+            "--network=dev is no longer supported."
+        );
+    }
+
+    /// Four separators are not enough on their own: the stamp and the level
+    /// are what make it a record.
+    #[test]
+    fn pipes_without_a_stamp_and_level_are_not_a_record() {
+        for raw in [
+            "a | b | INFO | c | d",
+            "2026-12-09 01:10:51.119+0000 | t | NOPE | c | d",
+            "01:10:51.119 | t | INFO | c | d",
+            "2026-09-14 01:16:54.282 INFO  - Configuration | Network: hoodi | x | y",
+        ] {
+            assert!(parse_pipe(raw).is_none(), "claimed {raw:?}");
+        }
+    }
+
+    /// `--tz` reaches pipe lines too, through their stated offset.
+    #[test]
+    fn tz_rewrites_a_pipe_stamp() {
+        let out = format_log_line(TEKU_PIPE, Some(&fixed(13, 0)));
+        assert!(
+            out.contains("2026-12-09 14:10:51.119+13:00 INFO [TimeTickTask]"),
+            "{out:?}"
+        );
+    }
 
     /// A line copied verbatim off a bare-metal node. Teku's own JSON layout
     /// names the field `timestamp` and separates the milliseconds with a
