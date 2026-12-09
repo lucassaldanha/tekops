@@ -199,23 +199,41 @@ impl RecordBuilder {
     ///
     /// Two jobs. A time-only stamp is dated from the last absolute time seen,
     /// rolling the date forward when the time of day goes backwards (which is
-    /// midnight, not a clock change). And the result is clamped to be
+    /// midnight, not a clock change); a source's first stamp, with nothing seen
+    /// before it, lands on the day nearest the session's start. And the
+    /// result is clamped to be
     /// non-decreasing, because `Merger` compares queue heads and would
     /// silently misorder if a queue were not sorted - a clock change must cost
     /// one misplaced line, not a corrupted merge.
     fn resolve(&self, stamp: Stamp) -> LogTime {
         let candidate = match stamp {
             Stamp::Absolute(t) => t,
-            Stamp::TimeOfDay(ms) => {
-                let base = self.last.map(|t| t.0).unwrap_or(self.session_start_ms);
-                let day = base.div_euclid(DAY_MS);
-                let same_day = day * DAY_MS + ms;
-                if same_day < base {
-                    LogTime(same_day + DAY_MS)
-                } else {
-                    LogTime(same_day)
+            Stamp::TimeOfDay(ms) => match self.last {
+                Some(LogTime(base)) => {
+                    let same_day = base.div_euclid(DAY_MS) * DAY_MS + ms;
+                    if same_day < base {
+                        LogTime(same_day + DAY_MS)
+                    } else {
+                        LogTime(same_day)
+                    }
                 }
-            }
+                // The first stamp has nothing before it to roll forward
+                // from, and it was written close to the session's start:
+                // the backlog just before, or the first live line just
+                // after. Rolling forward would date a backlog tomorrow.
+                None => {
+                    let start = self.session_start_ms;
+                    let same_day = start.div_euclid(DAY_MS) * DAY_MS + ms;
+                    let from_start = same_day - start;
+                    LogTime(if from_start > DAY_MS / 2 {
+                        same_day - DAY_MS
+                    } else if from_start < -DAY_MS / 2 {
+                        same_day + DAY_MS
+                    } else {
+                        same_day
+                    })
+                }
+            },
         };
         match self.last {
             Some(last) if candidate < last => last,
@@ -1322,6 +1340,85 @@ mod tests {
         assert_eq!(
             after.time,
             LogTime(crate::dump::days_from_civil(2026, 9, 15) * 86_400_000 + 1_000)
+        );
+    }
+
+    /// A source's first stamp, when it has no date, is placed on the day
+    /// that puts it nearest the session's start. It is either the backlog,
+    /// written shortly before, or the first live line, written just after.
+    /// Rolling it forward like a later stamp dated the whole `-n` backlog
+    /// tomorrow, which nothing noticed while both sources were time-only and
+    /// shifted together, and which sorts every one of its lines after a
+    /// dated source's.
+    #[test]
+    fn a_first_time_only_stamp_lands_nearest_the_session_start() {
+        let day = crate::dump::days_from_civil(2026, 9, 14) * DAY_MS;
+        let hm = |h: i64, m: i64| h * 3_600_000 + m * 60_000;
+        for (start, line, expected) in [
+            // The backlog, ten minutes before a noon start: same day.
+            (day + hm(12, 0), "11:50:00.000 INFO  - x", day + hm(11, 50)),
+            // The first live line, just after the start: same day too.
+            (
+                day + hm(12, 0),
+                "12:00:00.300 INFO  - x",
+                day + hm(12, 0) + 300,
+            ),
+            // A backlog line from before midnight, for a session started
+            // just after it: yesterday.
+            (
+                day + hm(0, 5),
+                "23:50:00.000 INFO  - x",
+                day - DAY_MS + hm(23, 50),
+            ),
+            // A first live line just after midnight, for a session started
+            // just before it: tomorrow.
+            (
+                day + hm(23, 59),
+                "00:00:30.000 INFO  - x",
+                day + DAY_MS + 30_000,
+            ),
+        ] {
+            let mut b = RecordBuilder::new(Source::Vc, start);
+            b.push_line(line);
+            let r = b.finish().expect("pending");
+            assert_eq!(r.time, LogTime(expected), "{line} at start {start}");
+        }
+    }
+
+    /// The same bug through `Merger`: a dated pipe source and a time-only
+    /// console source deliver their backlogs as a burst, and they still
+    /// interleave.
+    #[test]
+    fn a_time_only_backlog_interleaves_with_a_dated_one() {
+        let t0 = Instant::now();
+        let start = ms(12, 0, 0);
+        let mut m = Merger::new(
+            vec![Source::Bn, Source::Vc],
+            Duration::from_millis(250),
+            t0,
+            start,
+        );
+        m.push_line(
+            Source::Bn,
+            "2026-09-17 11:50:00.000+0000 | main | INFO  | C | bn old",
+            t0,
+            start,
+        );
+        m.push_line(Source::Vc, "11:50:01.000 INFO  - vc old", t0, start);
+        m.push_line(
+            Source::Bn,
+            "2026-09-17 11:50:02.000+0000 | main | INFO  | C | bn newer",
+            t0,
+            start,
+        );
+
+        assert_eq!(
+            texts(&m.drain_all()),
+            vec![
+                "2026-09-17 11:50:00.000+0000 | main | INFO  | C | bn old",
+                "11:50:01.000 INFO  - vc old",
+                "2026-09-17 11:50:02.000+0000 | main | INFO  | C | bn newer",
+            ]
         );
     }
 
