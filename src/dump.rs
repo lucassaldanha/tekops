@@ -3,6 +3,8 @@
 //! Split the way `logfmt.rs` and `host.rs` are: `render_dump` and the date
 //! helpers are pure and hold every formatting decision, and `run_dump` holds
 //! all the I/O.
+//!
+//! The execution client's log is deliberately not dumped: `redact.rs` is tuned for Teku.
 
 use crate::logs::{producer_argv, slot_target, wall_clock_ms, Lines, LogSources, LogTarget, Mode};
 use crate::merge::{Merger, Source, MERGE_WINDOW};
