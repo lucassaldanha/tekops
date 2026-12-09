@@ -81,8 +81,7 @@ fn date_days(s: &str) -> Option<i64> {
     Some(crate::dump::days_from_civil(y, m, d))
 }
 
-/// The timestamp of one log line, in whichever of Teku's three layouts it
-/// arrived.
+/// The timestamp of one log line, in whichever layout it arrived.
 ///
 /// | Layout | Shape | Zone |
 /// | --- | --- | --- |
@@ -90,6 +89,7 @@ fn date_days(s: &str) -> Option<i64> {
 /// | JSON, ECS template | `2026-09-01T10:00:00.000Z` | UTC |
 /// | Console, both Docker stacks | `2026-09-14 01:16:54.217` | none stated |
 /// | Console, time-only | `01:16:54.217` | none stated, no date |
+/// | Pipe (Teku's file appender, Besu) | `2026-12-09 01:10:51.119+0000` | stated |
 ///
 /// The first row is what a stock bare-metal Teku writes, taken off a real
 /// node: a comma before the milliseconds and no zone at all. The `Z`-suffixed
@@ -97,12 +97,15 @@ fn date_days(s: &str) -> Option<i64> {
 /// the bare-metal shape - it is not, and assuming so cost `merge.rs` every
 /// line of a bare-metal beacon node.
 ///
-/// **Only the ECS form states a timezone; everything else is taken at face
-/// value.** If a beacon node logs local time while a validator container runs
-/// a non-UTC `TZ`, a merge across the two is wrong by that offset. Containers
-/// default to UTC and servers usually run UTC, so this is a documented
-/// limitation rather than a correction; the fix, if a real node shows it, is
-/// to estimate a per-source offset from arrival times.
+/// **Every stamp is taken at face value, including one that states its
+/// offset.** The offset is read, so a malformed one rejects the stamp, and
+/// then dropped: this function's answer is what `merge.rs` orders by, and the
+/// order across sources is the times the processes printed (see `Merger`).
+/// Converting the stamps that state a zone while taking the zone-less ones as
+/// printed would misorder exactly the node it claims to help: a non-UTC host
+/// whose Teku console logs local time with no zone, beside a Besu logging the
+/// same local time with its offset. `--tz` is where the offset matters, and
+/// `restamp` honours it.
 ///
 /// Returning `None` is meaningful rather than a failure: a line with no
 /// timestamp is a stack trace's continuation, and `merge.rs` uses exactly
@@ -110,6 +113,7 @@ fn date_days(s: &str) -> Option<i64> {
 pub fn parse_timestamp(s: &str) -> Option<Stamp> {
     let s = s.trim_end_matches('Z');
     if let Some((date, time)) = s.split_once(['T', ' ']) {
+        let (time, _offset) = split_offset(time)?;
         return Some(Stamp::Absolute(LogTime(
             date_days(date)? * 86_400_000 + time_of_day_ms(time)?,
         )));
@@ -117,14 +121,46 @@ pub fn parse_timestamp(s: &str) -> Option<Stamp> {
     time_of_day_ms(s).map(Stamp::TimeOfDay)
 }
 
+/// A date-time stamp's time of day, with any trailing UTC offset split off
+/// and returned in milliseconds (`0` when there is none).
+///
+/// Accepts both spellings log4j writes for `ZZZ`: `+0000` from the newer
+/// formatter, `+00:00` from the older FastDatePrinter. `None` for a suffix that
+/// starts like an offset but is not one, so a malformed stamp is rejected
+/// rather than half-read. The time itself never contains `+` or `-`, which is
+/// what makes the last one the start of the offset.
+fn split_offset(time: &str) -> Option<(&str, i64)> {
+    let Some(at) = time.rfind(['+', '-']) else {
+        return Some((time, 0));
+    };
+    let (time, suffix) = time.split_at(at);
+    let sign = if suffix.starts_with('-') { -1 } else { 1 };
+    let digits = &suffix[1..];
+    let (h, m) = match digits.len() {
+        4 => (&digits[..2], &digits[2..]),
+        5 if &digits[2..3] == ":" => (&digits[..2], &digits[3..]),
+        _ => return None,
+    };
+    if !(h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((time, sign * (h * 3_600_000 + m * 60_000)))
+}
+
 const DAY_MS: i64 = 86_400_000;
 
 /// The zone `tekops logs --tz` renders timestamps in.
 ///
-/// Every stamp is read as UTC. That is the premise of the flag: tekops
-/// recommends logging UTC, and `--tz` is how an operator reads such a log in
-/// their own time. A node already logging local time would be shifted twice,
-/// and nothing in the line can tell tekops that it was.
+/// Every stamp that states no offset is read as UTC. That is the premise of
+/// the flag: tekops recommends logging UTC, and `--tz` is how an operator
+/// reads such a log in their own time. A node already logging local time with
+/// no offset would be shifted twice, and nothing in the line can tell tekops
+/// that it was. A stamp that does state one (the pipe layout's `+0000`) is
+/// converted from the instant it names.
 ///
 /// `today` is the zone's offset at session start, in milliseconds, and is only
 /// for the time-only console layout: with no date there is no instant to look
@@ -142,8 +178,8 @@ impl DisplayZone {
     }
 }
 
-/// `s` rewritten into `zone`, in the same shape it arrived in, with the offset
-/// appended (replacing a `Z` if it had one).
+/// `s` rewritten into `zone`, in the same shape it arrived in, with the
+/// zone's offset appended (replacing a `Z` or a stated offset if it had one).
 ///
 /// Same shape means the same date/time separator, the same millisecond
 /// separator and the same number of millisecond digits, so a converted line
@@ -151,20 +187,28 @@ impl DisplayZone {
 /// unsuffixed local time would sit in the pager looking exactly like the UTC
 /// stamps the node writes.
 ///
+/// A stated offset is honoured here even though `parse_timestamp` drops it:
+/// ordering is by the times as printed, but `--tz` claims to show an instant,
+/// and the offset is what says which one.
+///
 /// `None` for anything `parse_timestamp` does not accept, which the caller
 /// leaves untouched rather than guessing at.
 fn restamp(s: &str, zone: &DisplayZone) -> Option<String> {
     let body = s.strip_suffix('Z').unwrap_or(s);
-    let (date_sep, time) = match body.split_once(['T', ' ']) {
-        Some((date, time)) => (Some(&body[date.len()..=date.len()]), time),
-        None => (None, body),
+    let (date_sep, time, stated) = match body.split_once(['T', ' ']) {
+        Some((date, time)) => {
+            let (time, stated) = split_offset(time)?;
+            (Some(&body[date.len()..=date.len()]), time, stated)
+        }
+        None => (None, body, 0),
     };
     let millis = time
         .split_once(['.', ','])
         .map(|(hms, ms)| (&time[hms.len()..=hms.len()], ms.len()));
 
     let (days, ms_of_day, offset) = match parse_timestamp(s)? {
-        Stamp::Absolute(LogTime(ms)) => {
+        Stamp::Absolute(LogTime(face_value)) => {
+            let ms = face_value - stated;
             let at = Timestamp::from_millisecond(ms).ok()?;
             let offset = i64::from(zone.tz.to_offset(at).seconds()) * 1_000;
             let local = ms + offset;
@@ -241,9 +285,8 @@ fn looks_like_timestamp(s: &str) -> bool {
 ///
 /// Three fields, not five: there is no thread and no class. Teku's five-field
 /// pipe-delimited `FILE_MESSAGE_FORMAT` belongs to the *file* appender and is
-/// deliberately not parsed here - no deployment this targets emits it, and Teku
-/// puts literal pipes inside its own messages (`Configuration | Network: hoodi`),
-/// so a pipe splitter would both miss every real line and mangle those.
+/// `parse_pipe`'s job. This comment once said no deployment emits it; a
+/// mainnet node writing it to its log file said otherwise.
 ///
 /// Splitting on the *first* `" - "` is what keeps a message containing one
 /// whole, since the header never contains a `" - "`. `%-5level` right-pads, so
@@ -267,6 +310,54 @@ fn parse_console(raw: &str) -> Option<Fields> {
         // and fall through to passthrough.
         throwable: String::new(),
     })
+}
+
+/// The five-field pipe layout, which Teku's file appender and Besu share:
+///
+/// ```text
+/// %d{yyyy-MM-dd HH:mm:ss.SSSZZZ} | %t | %-5level | %c{1} | %msg%n
+/// 2026-12-09 01:10:51.119+0000 | TimeTickTask | INFO  | teku-event-log | Slot Event ...
+/// ```
+///
+/// Sanitized before splitting, because Besu writes ANSI around every field and
+/// every separator even when its output is piped; stripping only the head
+/// would leave escapes inside the ` | ` it splits on.
+///
+/// Both clients put pipes in their own messages (Teku's `Configuration |
+/// Network: hoodi`, Besu's `FCU(VALID) | head: ...`), so only the first four
+/// separators split and the message keeps the rest. The guards are what stop
+/// this from claiming arbitrary text with enough pipes in it: the first field
+/// must be a dated timestamp and the third a level.
+fn parse_pipe(raw: &str) -> Option<Fields> {
+    let clean = sanitize(raw);
+    let mut fields = clean.splitn(5, " | ");
+    let (timestamp, thread, level, class, message) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?.trim_end(),
+        fields.next()?,
+        fields.next()?,
+    );
+    if !LEVELS.contains(&level) || !matches!(parse_timestamp(timestamp), Some(Stamp::Absolute(_))) {
+        return None;
+    }
+    Some(Fields {
+        timestamp: timestamp.to_string(),
+        level: level.to_string(),
+        // Same shape as JSON's, which carries the same two fields.
+        middle: format!("[{thread}] {class} "),
+        message: message.to_string(),
+        // Stack traces arrive as their own physical lines, as on the console.
+        throwable: String::new(),
+    })
+}
+
+/// The timestamp of a pipe-layout line, for `merge::leading_timestamp`.
+///
+/// Goes through `parse_pipe` rather than splitting the head again, so what
+/// counts as a pipe line for ordering and for colouring cannot drift apart.
+pub fn pipe_timestamp(raw: &str) -> Option<Stamp> {
+    parse_pipe(raw).and_then(|f| parse_timestamp(&f.timestamp))
 }
 
 /// The timestamp field of a JSON log line, under either of the two names it
@@ -338,10 +429,12 @@ fn render(f: &Fields) -> String {
 /// passing the raw line through sanitized.
 ///
 /// JSON is attempted before the console layout because it is unambiguous: a
-/// line that parses as JSON is JSON. The console attempt is guarded by its two
-/// checks so it cannot claim arbitrary text, and anything neither parser
-/// accepts is still untrusted bytes headed for a terminal, so it gets the same
-/// sanitizing.
+/// line that parses as JSON is JSON. The console and pipe attempts are each
+/// guarded by a timestamp and a level check so neither can claim arbitrary
+/// text, and they cannot claim each other's lines: a console head has no
+/// ` | `, and a pipe head's level is not the word before a ` - `. Anything no
+/// parser accepts is still untrusted bytes headed for a terminal, so it gets
+/// the same sanitizing.
 ///
 /// With a `zone`, a parsed record's timestamp is rewritten into it (see
 /// `restamp`). A passthrough line is never touched: it has no timestamp field,
@@ -350,6 +443,8 @@ pub fn format_log_line(raw: &str, zone: Option<&DisplayZone>) -> String {
     let mut fields = if let Ok(value) = serde_json::from_str::<Value>(raw) {
         parse_json(&value)
     } else if let Some(fields) = parse_console(raw) {
+        fields
+    } else if let Some(fields) = parse_pipe(raw) {
         fields
     } else {
         return sanitize(raw);
@@ -360,9 +455,105 @@ pub fn format_log_line(raw: &str, zone: Option<&DisplayZone>) -> String {
     render(&fields)
 }
 
+/// Real pipe-layout lines, shared with `merge.rs`'s tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// Teku's file appender, copied off a mainnet node.
+    pub const TEKU_PIPE: &str = "2026-12-09 01:10:51.119+0000 | TimeTickTask | INFO  | teku-event-log | Slot Event  *** Slot: 15829552, Block: 784eae5601fe8ae1b1c54719d2a3120645a8b07b7dff74386180dae39ad6ddab, Justified: 494672, Finalized: 494671, Peers: 100";
+
+    /// Besu on the same node, logging to a file. Its message has pipes of its
+    /// own, unspaced (`)| 1754 tx`).
+    pub const BESU_IMPORTED: &str = "2026-12-09 01:13:37.005+0000 | engine-ordered-execution-0 | INFO  | EngineNewPayloadV4 | Imported #26,589,275  (c4e60.....ba81b)| 1754 tx (  7.5% parallel)| 16 ws|  1 blobs| 242.53 mwei bfee|  59,766,259 ( 99.6%) gas used| 183.6ms exec| 325.46 Mgas/s| 49 peers";
+
+    /// Besu again, with spaced ` | ` inside the message, which is the case a
+    /// naive split on every separator would mangle.
+    pub const BESU_FCU: &str = "2026-12-09 01:13:37.151+0000 | engine-ordered-execution-0 | INFO  | EngineForkchoiceUpdatedV3 | FCU(VALID) | head: c4e60.....ba81b | safe: 82c64.....94309 | finalized: 494c5.....9546d";
+
+    /// `hyperledger/besu:latest` under Docker with its output piped. Besu
+    /// writes ANSI even then, around every field and every separator. The
+    /// message starts on the next physical line.
+    pub const BESU_ANSI: &str = "\u{1b}[2m2026-12-09 01:14:27.752+0000\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[2mmain\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[33mWARN \u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[2mBesu\u{1b}[m\u{1b}[2m | \u{1b}[m\u{1b}[33m";
+
+    /// The line after a highlighted message in the same capture: Besu's
+    /// highlight wraps the newline, so the reset lands at the start of the
+    /// next physical line. A continuation, not a record.
+    pub const BESU_STRAY_RESET: &str = "\u{1b}[m--network=dev is no longer supported.";
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixtures::*;
     use super::*;
+
+    /// The bug that started this: Teku's file appender writes the pipe layout,
+    /// and it used to fall through to plain passthrough, uncoloured.
+    #[test]
+    fn teku_pipe_line_is_coloured_by_level() {
+        let out = format_log_line(TEKU_PIPE, None);
+        assert_eq!(
+            out,
+            "\u{1b}[32m2026-12-09 01:10:51.119+0000 INFO [TimeTickTask] teku-event-log - Slot Event  *** Slot: 15829552, Block: 784eae5601fe8ae1b1c54719d2a3120645a8b07b7dff74386180dae39ad6ddab, Justified: 494672, Finalized: 494671, Peers: 100\u{1b}[0m"
+        );
+    }
+
+    /// Only the first four separators split; the message keeps its own pipes,
+    /// spaced or not.
+    #[test]
+    fn besu_pipe_messages_keep_their_own_pipes() {
+        let out = format_log_line(BESU_IMPORTED, None);
+        assert!(
+            out.contains("INFO [engine-ordered-execution-0] EngineNewPayloadV4 - Imported #26,589,275  (c4e60.....ba81b)| 1754 tx"),
+            "{out:?}"
+        );
+        let out = format_log_line(BESU_FCU, None);
+        assert!(
+            out.contains("EngineForkchoiceUpdatedV3 - FCU(VALID) | head: c4e60.....ba81b | safe: 82c64.....94309 | finalized: 494c5.....9546d"),
+            "{out:?}"
+        );
+    }
+
+    /// Besu's own escapes, separators included, are gone before splitting, and
+    /// the line takes tekops's colour for its level.
+    #[test]
+    fn besu_ansi_line_parses_after_sanitizing() {
+        let out = format_log_line(BESU_ANSI, None);
+        assert_eq!(
+            out,
+            "\u{1b}[33m2026-12-09 01:14:27.752+0000 WARN [main] Besu - \u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn a_stray_reset_continuation_passes_through_clean() {
+        assert_eq!(
+            format_log_line(BESU_STRAY_RESET, None),
+            "--network=dev is no longer supported."
+        );
+    }
+
+    /// Four separators are not enough on their own: the stamp and the level
+    /// are what make it a record.
+    #[test]
+    fn pipes_without_a_stamp_and_level_are_not_a_record() {
+        for raw in [
+            "a | b | INFO | c | d",
+            "2026-12-09 01:10:51.119+0000 | t | NOPE | c | d",
+            "01:10:51.119 | t | INFO | c | d",
+            "2026-09-14 01:16:54.282 INFO  - Configuration | Network: hoodi | x | y",
+        ] {
+            assert!(parse_pipe(raw).is_none(), "claimed {raw:?}");
+        }
+    }
+
+    /// `--tz` reaches pipe lines too, through their stated offset.
+    #[test]
+    fn tz_rewrites_a_pipe_stamp() {
+        let out = format_log_line(TEKU_PIPE, Some(&fixed(13, 0)));
+        assert!(
+            out.contains("2026-12-09 14:10:51.119+13:00 INFO [TimeTickTask]"),
+            "{out:?}"
+        );
+    }
 
     /// A line copied verbatim off a bare-metal node. Teku's own JSON layout
     /// names the field `timestamp` and separates the milliseconds with a
@@ -803,6 +994,68 @@ mod tests {
         let raw = r#"{"@timestamp":"t","level":"INFO","thread":"main","class":"Node","message":"Started"}"#;
         let out = format_log_line(raw, Some(&fixed(12, 0)));
         assert!(out.contains("t INFO [main] Node - Started"), "{out:?}");
+    }
+
+    /// A stamp that states its own offset is converted from the instant it
+    /// names, and the offset it arrived with is replaced, not kept beside the
+    /// new one. The width of the milliseconds is measured with the offset
+    /// split off: measured over `217-05:00` it would slice a three-digit
+    /// string nine wide and panic.
+    #[test]
+    fn tz_converts_from_a_stated_offset_and_replaces_it() {
+        let raw = "2026-09-14 01:16:54.217-05:00 INFO  - m";
+        let out = format_log_line(raw, Some(&fixed(1, 0)));
+        assert!(
+            out.contains("2026-09-14 07:16:54.217+01:00 INFO - m"),
+            "{out:?}"
+        );
+    }
+
+    /// The same through JSON, the other path a stated offset reaches `--tz`
+    /// by, and in the colon-less spelling log4j's `ZZZ` writes.
+    #[test]
+    fn tz_converts_a_json_stamp_with_a_colon_less_offset() {
+        let raw = r#"{"timestamp":"2026-09-17T19:17:51.172+0000","level":"INFO","thread":"T","class":"C","message":"m"}"#;
+        assert_eq!(
+            stamp_of(raw, &fixed(12, 0)),
+            "2026-09-18T07:17:51.172+12:00"
+        );
+    }
+
+    /// For ordering, a stated offset is dropped and the time taken as printed,
+    /// the same face-value rule every zone-less stamp already follows. See
+    /// `parse_timestamp`.
+    #[test]
+    fn an_offset_is_read_and_dropped_for_ordering() {
+        let face_value = parse_timestamp("2026-12-09 01:10:51.119");
+        for s in [
+            "2026-12-09 01:10:51.119+0000",
+            "2026-12-09 01:10:51.119+00:00",
+            "2026-12-09 01:10:51.119-05:00",
+        ] {
+            assert_eq!(parse_timestamp(s), face_value, "{s}");
+        }
+    }
+
+    /// Nothing writes an offset on a time-only stamp, and without a date it
+    /// could not name an instant anyway.
+    #[test]
+    fn a_time_only_stamp_with_an_offset_is_not_a_timestamp() {
+        assert_eq!(parse_timestamp("01:10:51.119+0000"), None);
+        assert_eq!(parse_timestamp("01:10:51.119-05:00"), None);
+    }
+
+    /// A malformed suffix is not quietly ignored.
+    #[test]
+    fn a_malformed_offset_is_not_a_timestamp() {
+        for s in [
+            "2026-12-09 01:10:51.119+00",
+            "2026-12-09 01:10:51.119+0:000",
+            "2026-12-09 01:10:51.119+2500",
+            "2026-12-09 01:10:51.119+00:6x",
+        ] {
+            assert_eq!(parse_timestamp(s), None, "{s}");
+        }
     }
 
     /// Free text is never rewritten, even when it starts with a time.

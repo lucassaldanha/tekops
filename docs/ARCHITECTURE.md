@@ -495,7 +495,8 @@ One log line in, one colorized line out.
 
 A pure function with no I/O, so the whole of it is unit-testable in
 isolation. `format_log_line` tries each known layout in turn, most specific
-first: JSON, then Teku's console layout, then a sanitized passthrough.
+first: JSON, then Teku's console layout, then the pipe layout, then a
+sanitized passthrough.
 
 The JSON is **not** a Teku default - it is a custom log4j2 config, so
 whoever set the node up chose to log that way. The console layout is what
@@ -508,6 +509,34 @@ than a hypothetical one.
 `TRACE`/`FATAL`) is what stops it claiming arbitrary `" - "`-containing
 prose as a log record. The level check alone would accept `some text INFO -
 hello`, so it is paired with a second guard on the timestamp's shape.
+
+**The pipe layout** is `%d{yyyy-MM-dd HH:mm:ss.SSSZZZ} | %t | %-5level |
+%c{1} | %msg%n`: Teku's file appender (`FILE_MESSAGE_FORMAT`) and Besu both
+write it. This module used to call it a layout no deployment emits; a mainnet
+node writing it to its log file proved otherwise, and until `parse_pipe`
+existed its lines were uncoloured and, in `merge.rs`, unordered. Three things
+about it are load-bearing:
+
+- **Sanitize before splitting.** Besu writes ANSI around every field and every
+  separator even when piped, so the raw line's ` | ` are not where they look.
+- **Split only the first four separators.** Both clients put pipes in their
+  messages (`Configuration | Network: hoodi`, `FCU(VALID) | head: ...`), and
+  the message keeps them.
+- **Guard on a dated timestamp and a level**, the same idea as
+  `parse_console`'s two guards, so enough pipes in prose are not a record.
+
+`merge::leading_timestamp` reads pipe stamps through `pipe_timestamp`, which
+is `parse_pipe` underneath, so what counts as a pipe line for colouring and
+for ordering cannot drift.
+
+**A stated offset is read, then used differently by the two consumers.** The
+pipe layout's `+0000` (or `+00:00`, the older log4j spelling) is parsed by
+`split_offset`, so a malformed one rejects the stamp. `parse_timestamp` then
+drops it: its answer is what `merge.rs` orders by, and that order is the times
+as printed. Converting only the stamps that state a zone would misorder the
+node it claims to help - a non-UTC host whose Teku console writes zone-less
+local time beside a Besu writing the same local time with its offset.
+`restamp` honours it, because `--tz` claims to show an instant.
 
 Every extracted field goes through `term::sanitize` first, and so does the
 raw line on the final passthrough path; the only escape sequences in the
@@ -524,8 +553,12 @@ rewrites a parsed record's timestamp into it. Only the timestamp field of a
 record a parser accepted is touched; passthrough lines are left alone, since
 rewriting digits in free text would be a guess.
 
-**Every stamp is read as UTC**, which is the premise of the flag (issue #30):
-tekops recommends a UTC log, and `--tz` is for reading one. This is also why
+**Every stamp that states no offset is read as UTC**, which is the premise of
+the flag (issue #30): tekops recommends a UTC log, and `--tz` is for reading
+one. A stamp that states one is converted from the instant it names, and its
+suffix is replaced rather than kept beside the new one; the millisecond width
+is measured with the offset split off, or `217-05:00` would be sliced nine
+wide and panic. This is also why
 the output keeps the line's own shape (date separator, millisecond separator
 and width) but always **appends the offset**: a converted time with no suffix
 would look exactly like the unzoned stamps Teku writes, which is the
@@ -645,6 +678,14 @@ that moves backwards to its predecessor, and a record whose first line has no
 parseable timestamp inherits the previous one's. Both keep the per-source
 queue ordered, which is what the head-only comparison depends on; without the
 clamp a clock change would corrupt the merge rather than misplace one line.
+**A source's first time-only stamp lands on the day nearest the session's
+start**; every later one is dated from the last time seen and rolls forward
+at midnight. The first stamp has nothing to roll forward from, and it is
+either the backlog written just before the session or the first live line
+written just after. Rolling it forward from session start, as the code once
+did, dated a whole `-n` backlog tomorrow. Two time-only sources shifted
+together and hid it; beside a dated source every time-only line sorted last.
+
 `Merger::push` is deliberately a plain `push_back` and does **not** sort
 defensively - that would cost time on every record and, worse, would mask a
 `RecordBuilder` that stopped clamping, making the invariant untestable.

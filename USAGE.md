@@ -61,7 +61,9 @@ be mistaken for one the node wrote:
 
 - **Timestamps are read as UTC.** That is what the flag is for. A node that
   already logs local time gets shifted a second time, and nothing in the line
-  tells tekops otherwise.
+  tells tekops otherwise. The exception is a timestamp that states its own
+  offset, like the `+0000` in Teku's log-file layout: that one is converted
+  from the time it actually names.
 - **The offset is looked up per line**, so a session spanning a DST change
   shows each side at its own offset. The exception is Teku's time-only console
   layout, which carries no date: those lines use the offset in force when the
@@ -150,7 +152,10 @@ at face value.** That is only meaningful if both processes stamp the same
 clock. Almost nothing Teku writes states a zone - a stock bare-metal node's
 JSON is `2026-09-17T19:17:51,172` and the console layout both Docker stacks
 use is `2026-09-14 01:16:54.217`; only log4j2's ECS template writes the
-`Z`-suffixed UTC form. So a bare-metal beacon node logging local time beside a
+`Z`-suffixed UTC form. Teku's log-file layout does state one
+(`2026-12-09 01:10:51.119+0000`), but the merge still orders by the time as
+printed and ignores the offset, so every layout is compared the same way. So a
+bare-metal beacon node logging local time beside a
 validator container running UTC produces two sets of timestamps that cannot be
 compared, and the merge then puts every line of one process before every line
 of the other.
@@ -190,9 +195,10 @@ is a convenient way to confirm the change took.
 
 **Midnight in a backlog.** Teku's console layout has a time-only variant with
 no date. Those lines inherit the date of the last full timestamp from the same
-source, and a backwards jump in time of day is read as a day rollover. A live
-session crosses midnight correctly; a `-n` backlog that spans midnight can
-misorder around the boundary.
+source, and a backwards jump in time of day is read as a day rollover. With
+no full timestamp to go on, the first line is placed on the day nearest when
+the session started. A live session crosses midnight correctly; a `-n` backlog
+that spans midnight can misorder around the boundary.
 
 ### In the pager
 
@@ -867,7 +873,9 @@ typed.
 ### Log colourizing under Docker
 
 Under Docker, Teku logs in its console layout rather than the JSON a bare-metal
-node is usually configured to write, and `tekops logs` colourizes both.
+node is usually configured to write, and `tekops logs` colourizes both. It
+also colourizes the pipe-delimited layout Teku writes to its log file
+(`2026-12-09 01:10:51.119+0000 | TimeTickTask | INFO  | teku-event-log | ...`).
 
 ## Configuration file
 
