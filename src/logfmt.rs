@@ -352,6 +352,14 @@ fn parse_pipe(raw: &str) -> Option<Fields> {
     })
 }
 
+/// The timestamp of a pipe-layout line, for `merge::leading_timestamp`.
+///
+/// Goes through `parse_pipe` rather than splitting the head again, so what
+/// counts as a pipe line for ordering and for colouring cannot drift apart.
+pub fn pipe_timestamp(raw: &str) -> Option<Stamp> {
+    parse_pipe(raw).and_then(|f| parse_timestamp(&f.timestamp))
+}
+
 /// The timestamp field of a JSON log line, under either of the two names it
 /// is written with.
 ///

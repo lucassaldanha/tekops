@@ -8,7 +8,7 @@
 //!
 //! `logs.rs` owns the threads that feed this.
 
-use crate::logfmt::{json_timestamp, parse_timestamp, LogTime, Stamp};
+use crate::logfmt::{json_timestamp, parse_timestamp, pipe_timestamp, LogTime, Stamp};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -224,19 +224,28 @@ impl RecordBuilder {
     }
 }
 
-/// The timestamp at the head of a raw line, in either layout.
+/// The timestamp at the head of a raw line, in any of the three layouts.
 ///
 /// JSON carries it in `timestamp` or `@timestamp` (see
 /// `logfmt::json_timestamp`); the console layout puts it first, before the
-/// level. Anything else has none, which is what marks a continuation line.
+/// level; the pipe layout puts it first, before the thread (see
+/// `logfmt::pipe_timestamp`). Anything else has none, which is what marks a
+/// continuation line.
 fn leading_timestamp(raw: &str) -> Option<Stamp> {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
         return json_timestamp(&value).and_then(parse_timestamp);
     }
-    // The console layout's head is `<timestamp> <LEVEL> - `, so the timestamp
-    // is everything before the last space of the head. Splitting on " - "
-    // first is what keeps a message containing a space-dash-space whole, the
-    // same reasoning as `logfmt::parse_console`.
+    console_timestamp(raw).or_else(|| pipe_timestamp(raw))
+}
+
+/// The console layout's head is `<timestamp> <LEVEL> - `, so the timestamp
+/// is everything before the last space of the head. Splitting on " - "
+/// first is what keeps a message containing a space-dash-space whole, the
+/// same reasoning as `logfmt::parse_console`.
+///
+/// A function of its own so a miss falls through to the pipe layout: a pipe
+/// line whose message contains ` - ` used to stop here with no timestamp.
+fn console_timestamp(raw: &str) -> Option<Stamp> {
     let (head, _) = raw.split_once(" - ")?;
     let (timestamp, _level) = head.trim_end().rsplit_once(' ')?;
     parse_timestamp(timestamp)
@@ -983,6 +992,88 @@ mod tests {
     /// `timestamp`, not `@timestamp`, and the millisecond separator is a
     /// comma. Teku's own JSON layout writes both that way.
     const REAL_BARE_METAL_LINE: &str = r#"{"timestamp":"2026-09-17T19:17:51,172","host":"validator","level":"INFO","thread":"TimeTickTask","class":"teku-event-log","message":"Slot Event  *** Slot: 15233787, Peers: 95","throwable":""}"#;
+
+    fn absolute(y: i64, mo: u32, d: u32, h: i64, mi: i64, s: i64, ms: i64) -> Option<Stamp> {
+        Some(Stamp::Absolute(LogTime(
+            crate::dump::days_from_civil(y, mo, d) * DAY_MS
+                + h * 3_600_000
+                + mi * 60_000
+                + s * 1_000
+                + ms,
+        )))
+    }
+
+    /// Teku's file appender and Besu share the pipe layout, and neither used
+    /// to carry a timestamp as far as this module could tell, so a merge
+    /// against either had nothing to order by.
+    #[test]
+    fn pipe_lines_have_a_timestamp() {
+        use crate::logfmt::fixtures::*;
+        assert_eq!(
+            leading_timestamp(TEKU_PIPE),
+            absolute(2026, 12, 9, 1, 10, 51, 119)
+        );
+        assert_eq!(
+            leading_timestamp(BESU_IMPORTED),
+            absolute(2026, 12, 9, 1, 13, 37, 5)
+        );
+        assert_eq!(
+            leading_timestamp(BESU_FCU),
+            absolute(2026, 12, 9, 1, 13, 37, 151)
+        );
+        assert_eq!(
+            leading_timestamp(BESU_ANSI),
+            absolute(2026, 12, 9, 1, 14, 27, 752)
+        );
+    }
+
+    /// The console branch looks for ` - ` first. A pipe line whose message
+    /// contains one must still reach the pipe branch, not stop there.
+    #[test]
+    fn a_pipe_line_with_a_dash_in_its_message_keeps_its_timestamp() {
+        let raw = "2026-12-09 01:13:37.005+0000 | main | WARN  | Besu | peer a - b dropped";
+        assert_eq!(leading_timestamp(raw), absolute(2026, 12, 9, 1, 13, 37, 5));
+    }
+
+    /// End to end through `Merger`: a beacon node writing the pipe layout and
+    /// a validator writing the console layout interleave by time, and a pipe
+    /// record keeps its stack trace.
+    #[test]
+    fn a_pipe_source_and_a_console_source_interleave() {
+        let t0 = Instant::now();
+        let mut m = Merger::new(
+            vec![Source::Bn, Source::Vc],
+            Duration::from_millis(250),
+            t0,
+            ms(12, 0, 0),
+        );
+        let pipe = |s: i64, text: &str| {
+            format!("2026-09-17 12:00:{s:02}.000+0000 | main | INFO  | C | {text}")
+        };
+        m.push_line(Source::Bn, &pipe(0, "bn one"), t0, ms(12, 0, 0));
+        m.push_line(Source::Bn, "\tat Foo.run(Foo.java:42)", t0, ms(12, 0, 0));
+        m.push_line(Source::Vc, &at(12, 0, 1, "vc one"), t0, ms(12, 0, 1));
+        m.push_line(Source::Bn, &pipe(2, "bn two"), t0, ms(12, 0, 2));
+        m.push_line(Source::Vc, &at(12, 0, 3, "vc two"), t0, ms(12, 0, 3));
+
+        let lines: Vec<String> = m.drain_all().into_iter().flat_map(|r| r.lines).collect();
+        let expected = ["bn one", "Foo.java:42)", "vc one", "bn two", "vc two"];
+        assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+        for (line, end) in lines.iter().zip(expected) {
+            assert!(line.ends_with(end), "{lines:#?}");
+        }
+        assert_eq!(m.take_skew_note(), None);
+    }
+
+    #[test]
+    fn pipe_continuations_have_no_timestamp() {
+        use crate::logfmt::fixtures::*;
+        assert_eq!(leading_timestamp(BESU_STRAY_RESET), None);
+        assert_eq!(
+            leading_timestamp("\tat org.hyperledger.besu.Foo.run(Foo.java:42)"),
+            None
+        );
+    }
 
     #[test]
     fn the_real_bare_metal_json_line_has_a_timestamp() {
