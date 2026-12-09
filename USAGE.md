@@ -27,6 +27,7 @@ config file instead - see [Configuration file](#configuration-file).
     tekops logs -n 2000          # 2000 lines of scrollback instead of the default 500
     tekops logs --lines 0        # skip existing output, follow only new lines
     tekops logs --container rocketpool_eth2   # read a container's logs
+    tekops logs --el             # just the execution client's log, once one is set up
 
 `logs` opens with the last 500 lines already in the buffer and then follows
 new output. `-n`/`--lines` changes that count; it is passed straight to
@@ -39,7 +40,6 @@ the first positional is now always a path. Typing `teku` there reads as a file
 named `./teku` in the current directory, which almost never exists, so it fails
 with a bare "no such file" error that gives no hint why. Drop the word -
 `tekops logs` alone already tails the Teku log (or a detected container).
-Execution-client logs are not supported; see issue #3 for that decision.
 
 Under Docker the source is a container rather than a file. See
 [Docker deployments](#docker-deployments).
@@ -141,9 +141,10 @@ Rocket Pool's External Consensus Client mode, where the beacon node lives
 somewhere else entirely - nothing is assumed, and `tekops logs` shows the
 validator alone.
 
-`--bn` and `--vc` filter whatever resolved, rather than naming anything. They
-are mutually exclusive, and asking for a process that has no source is an
-error naming that process rather than an empty session.
+`--bn`, `--vc` and `--el` filter whatever resolved, rather than naming
+anything. Each one keeps its own process and drops the other two. They are
+mutually exclusive, and asking for a process that has no source is an error
+naming that process rather than an empty session.
 
 #### Timezones: the two processes must agree on a clock
 
@@ -199,6 +200,56 @@ source, and a backwards jump in time of day is read as a day rollover. With
 no full timestamp to go on, the first line is placed on the day nearest when
 the session started. A live session crosses midnight correctly; a `-n` backlog
 that spans midnight can misorder around the boundary.
+
+### Execution-client logs
+
+    tekops logs                                        # Teku and the EL, merged, once the EL is set up
+    tekops logs --el                                   # just the execution client
+    tekops logs --el-container eth-docker-execution-1  # just that container's log
+    tekops logs --el-logs-file /var/log/besu/besu.log  # just that file
+
+tekops does not find an execution client on its own: there is no detection
+and no default path. Besu writes no log file unless configured to, so on most
+Docker nodes the container is the thing to name. Set it once in the config
+file:
+
+```toml
+el_container = "eth-docker-execution-1"   # or:
+el_logs_file = "/var/log/besu/besu.log"   # only reached when el_container is unset
+```
+
+or with `$TEKOPS_EL_CONTAINER` / `$TEKOPS_EL_LOGS_FILE`, or per run with
+`--el-container` / `--el-logs-file`. The ladder is flag, then variable, then
+config file, container before file within each.
+
+With the EL configured, `tekops logs` merges it with Teku's log into one
+timeline, and every line is tagged `[bn]`, `[vc]` or `[el]`:
+
+    [bn] 2026-12-09 01:13:36.990 INFO  - Slot Event  *** Slot: 15829566 ...
+    [el] 2026-12-09 01:13:37.151+0000 | engine-ordered-execution-0 | INFO  | EngineForkchoiceUpdatedV3 | FCU(VALID) | ...
+
+Lines with the same timestamp go in `bn`, `vc`, `el` order. `-n` is per
+source, so a three-source session buffers up to three times as much.
+
+**Besu's lines are coloured and ordered**, because Besu writes the same
+pipe-delimited layout as Teku's log file. Other execution clients (Geth,
+Nethermind, Reth) pass through as-is, tagged `[el]`. tekops cannot read their
+timestamps, so their lines are not ordered against Teku's.
+
+How the EL fits the rules above:
+
+- **Naming any process by flag or variable shows only the processes you
+  named.** `tekops logs --el-logs-file x` shows the EL alone, and
+  `tekops logs --container c` hides a configured EL. A config entry is not a
+  name in this sense: a configured EL joins whatever else resolved.
+- **An exported variable counts.** With `$TEKOPS_CONTAINER` set in your
+  shell, a configured EL stays hidden, and `tekops logs --el` says so.
+- **With only the EL configured**, `tekops logs` still looks for Teku at its
+  default path, and if that file is missing says so beside the EL stream.
+
+`dump-logs` does not include the execution client's log. Its anonymiser is
+tuned for Teku, and Besu lines carry enode URLs, IP addresses and peer IDs
+that `--gist` would upload.
 
 ### In the pager
 
@@ -887,7 +938,7 @@ config file, so it survives a new shell and can be copied to a second node.
 or `$XDG_CONFIG_HOME/tekops/config.toml` when that variable is set. An absent
 file is not an error, and neither is an absent `$HOME`.
 
-`config.example.toml` ships in the release tarball and documents all eleven
+`config.example.toml` ships in the release tarball and documents all thirteen
 keys. Its keys are commented out, so copying it verbatim changes nothing -
 uncomment only the lines you want. Be deliberate about `stack` in particular:
 uncommenting it changes every default port at once.
@@ -903,6 +954,8 @@ uncommenting it changes every default port at once.
 | `logs_file`     | `$TEKOPS_LOGS_FILE`     | Beacon node's log file to tail          |
 | `vc_container`  | `$TEKOPS_VC_CONTAINER`  | Validator client's container            |
 | `vc_logs_file`  | `$TEKOPS_VC_LOGS_FILE`  | Validator client's log file             |
+| `el_container`  | `$TEKOPS_EL_CONTAINER`  | Execution client's container            |
+| `el_logs_file`  | `$TEKOPS_EL_LOGS_FILE`  | Execution client's log file             |
 | `data_dir`      | `$TEKOPS_DATA_DIR`      | Filesystem `doctor` checks for space    |
 | `tz`            | `$TEKOPS_TZ`           | Zone `logs` shows timestamps in         |
 
@@ -955,6 +1008,11 @@ giving a seven-step chain: `--container` or a positional path, then
 then `logs_file` from the file, then a detected container, then the built-in
 Teku log path. Naming a container beats naming a file within each tier, for the
 same reason in both: it is the more specific statement.
+
+The execution client's source has a shorter chain: `--el-container` or
+`--el-logs-file`, then `$TEKOPS_EL_CONTAINER`, then `$TEKOPS_EL_LOGS_FILE`, then
+`el_container`, then `el_logs_file`. No detection and no default sits below
+it; see [Execution-client logs](#execution-client-logs).
 
 ### A typo is fatal, on purpose
 

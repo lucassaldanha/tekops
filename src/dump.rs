@@ -3,6 +3,8 @@
 //! Split the way `logfmt.rs` and `host.rs` are: `render_dump` and the date
 //! helpers are pure and hold every formatting decision, and `run_dump` holds
 //! all the I/O.
+//!
+//! The execution client's log is deliberately not dumped: `redact.rs` is tuned for Teku.
 
 use crate::logs::{producer_argv, slot_target, wall_clock_ms, Lines, LogSources, LogTarget, Mode};
 use crate::merge::{Merger, Source, MERGE_WINDOW};
@@ -695,6 +697,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(path)),
             vc: None,
+            el: None,
         };
         let lines = read_sources(&sources, Lines::Last(3), &mut r).unwrap();
         assert_eq!(lines.len(), 3);
@@ -725,6 +728,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(path)),
             vc: None,
+            el: None,
         };
         let lines = read_sources(&sources, Lines::All, &mut r).unwrap();
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -766,6 +770,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(path)),
             vc: None,
+            el: None,
         };
         let lines = read_sources(&sources, Lines::All, &mut r).unwrap();
         assert!(lines.len() < count, "read all {count} lines");
@@ -782,6 +787,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(PathBuf::from("/nope/absent.log"))),
             vc: None,
+            el: None,
         };
         assert!(read_sources(&sources, Lines::Last(10), &mut r).is_err());
     }
@@ -808,6 +814,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(bn)),
             vc: Some(LogTarget::File(vc)),
+            el: None,
         };
         let lines = read_sources(&sources, Lines::Last(10), &mut r).unwrap();
 
@@ -834,6 +841,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(PathBuf::from("/nope/absent.log"))),
             vc: Some(LogTarget::File(vc)),
+            el: None,
         };
         let lines = read_sources(&sources, Lines::Last(10), &mut r).unwrap();
 
@@ -850,6 +858,7 @@ mod tests {
         let label = sources_label(&LogSources {
             bn: Some(LogTarget::File(PathBuf::from("/var/log/teku/teku.log"))),
             vc: Some(LogTarget::Container("rocketpool_validator".into())),
+            el: None,
         });
         assert!(label.contains("file /var/log/teku/teku.log"), "{label}");
         assert!(label.contains("container rocketpool_validator"), "{label}");
@@ -862,6 +871,7 @@ mod tests {
         let label = sources_label(&LogSources {
             bn: Some(LogTarget::Container("eth-docker-consensus-1".into())),
             vc: None,
+            el: None,
         });
         assert_eq!(label, "container eth-docker-consensus-1");
     }

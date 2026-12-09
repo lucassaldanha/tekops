@@ -165,6 +165,7 @@ pub enum LogTarget {
 pub struct LogSources {
     pub bn: Option<LogTarget>,
     pub vc: Option<LogTarget>,
+    pub el: Option<LogTarget>,
 }
 
 impl LogSources {
@@ -178,13 +179,16 @@ impl LogSources {
         if self.vc.is_some() {
             out.push(Source::Vc);
         }
+        if self.el.is_some() {
+            out.push(Source::El);
+        }
         out
     }
 }
 
 /// Everything that can say where the logs are.
 ///
-/// A struct rather than fifteen positional parameters, and every field
+/// A struct rather than two dozen positional parameters, and every field
 /// arrives as a value rather than being read here, so the whole precedence
 /// ladder is testable with no environment races and no Docker installed.
 pub struct SourceInputs {
@@ -200,6 +204,12 @@ pub struct SourceInputs {
     pub logs_file_cfg: Option<PathBuf>,
     pub vc_container_cfg: Option<String>,
     pub vc_logs_file_cfg: Option<PathBuf>,
+    pub el_container_flag: Option<String>,
+    pub el_logs_file_flag: Option<PathBuf>,
+    pub el_container_env: Option<String>,
+    pub el_logs_file_env: Option<String>,
+    pub el_container_cfg: Option<String>,
+    pub el_logs_file_cfg: Option<PathBuf>,
     pub detected_bn: Option<String>,
     pub detected_vc: Option<String>,
     /// Whether `DEFAULT_TEKU_LOG` exists on this host. Read by the caller
@@ -207,20 +217,25 @@ pub struct SourceInputs {
     /// This is the only evidence tekops has of a bare-metal beacon node: it
     /// runs under no container, so detection cannot see it.
     pub default_log_present: bool,
-    /// `--bn` / `--vc`: filters what resolved, rather than naming anything.
+    /// `--bn` / `--vc` / `--el`: filters what resolved, rather than naming
+    /// anything.
     pub select: Option<Source>,
 }
 
-/// Resolves both processes' log sources.
+/// Resolves each process's log source: beacon node, validator client and
+/// execution client.
 ///
-/// Each slot runs the same ladder the single source used to:
+/// The bn and vc slots run the same ladder the single source used to:
 /// flag > environment > config file > detection. Within a tier, naming a
 /// container beats naming a file, because it is the more specific statement.
+/// The el slot runs the same ladder without detection, and has no hardcoded
+/// default: Besu writes no log file unless told to, so there is nothing to
+/// guess.
 ///
 /// Three rules sit on top, and each exists to stop a specific wrong answer:
 ///
-/// 1. **Stating one side by flag or environment variable yields that side
-///    only.** The config file does not count, and neither does detection -
+/// 1. **Stating any slot by flag or environment variable yields the stated
+///    slots only.** The config file does not count, and neither does detection -
 ///    only the flag and environment tiers gate this. A flag or a variable is
 ///    typed for this invocation; config is ambient, describing the node
 ///    rather than expressing an intent for this run, so it free-mixes with
@@ -233,16 +248,20 @@ pub struct SourceInputs {
 ///    deployment this feature exists for, and the new behaviour is
 ///    intentional, not a regression of rule 1.
 /// 2. **The hardcoded default answers the bn slot when that file is actually
-///    there**, and otherwise only as a whole-command last resort. A bare-metal
-///    beacon node is invisible to detection - it runs under no container - so
-///    on a host running one beside a Rocket Pool validator, an operator with
-///    no config file has nothing that can fill the bn slot except the path
-///    itself existing. Keeping the existence gate is what stops a pure Rocket
+///    there**, and otherwise only as a whole-command last resort: when
+///    neither consensus slot resolved and nothing was stated by flag or
+///    environment variable. Without that second condition `--el-logs-file x`
+///    would bring Teku back and break rule 1; a merely configured EL does not
+///    stop it, so the operator still hears that Teku's log is missing. A
+///    bare-metal beacon node is invisible to detection - it runs under no
+///    container - so on a host running one beside a Rocket Pool validator, an
+///    operator with no config file has nothing that can fill the bn slot
+///    except the path itself existing. Keeping the existence gate is what stops a pure Rocket
 ///    Pool node being handed a "file not found" for a path it never had, and
 ///    the whole-command fallback is what keeps that message printing when
 ///    nothing resolved at all.
-/// 3. **`select` filters afterwards.** It names nothing, so it cannot
-///    interact with rule 1.
+/// 3. **`select` filters afterwards, keeping its own slot and clearing both
+///    others.** It names nothing, so it cannot interact with rule 1.
 ///
 /// `cli.rs::needs_detection` is this function's precedence list negated by
 /// hand, and since R12 the negation is per-slot: detection is skippable only
@@ -254,7 +273,8 @@ pub struct SourceInputs {
 /// rung that only answers one slot must not gate the whole condition. Get
 /// the first wrong and a configured operator pays for a `docker ps` spawn
 /// whose answer cannot be used; get the second wrong and a separated
-/// deployment silently keeps printing one stream.
+/// deployment silently keeps printing one stream. The el slot never reads
+/// detection, so its rungs have no clause there.
 pub fn resolve_log_sources(inputs: SourceInputs) -> LogSources {
     let bn_flags = [
         inputs.container_flag.map(LogTarget::Container),
@@ -291,14 +311,32 @@ pub fn resolve_log_sources(inputs: SourceInputs) -> LogSources {
     let vc_explicit = first_target(vc_flags.clone(), vc_env.clone(), [None, None]);
     let vc_stated = first_target(vc_flags, vc_env, vc_cfg);
 
-    // Rule 1: an unstated side stays silent when the other was stated by
-    // flag or environment variable. Config and detection free-mix on both
-    // sides otherwise, which is why the fallthrough arm below still resolves
-    // both independently through the full ladder.
-    let (mut bn, mut vc) = match (bn_explicit.is_some(), vc_explicit.is_some()) {
-        (true, false) => (bn_stated, None),
-        (false, true) => (None, vc_stated),
-        _ => (
+    let el_flags = [
+        inputs.el_container_flag.map(LogTarget::Container),
+        inputs.el_logs_file_flag.map(LogTarget::File),
+    ];
+    let el_env = [
+        inputs.el_container_env.map(LogTarget::Container),
+        inputs
+            .el_logs_file_env
+            .map(|p| LogTarget::File(PathBuf::from(p))),
+    ];
+    let el_cfg = [
+        inputs.el_container_cfg.map(LogTarget::Container),
+        inputs.el_logs_file_cfg.map(LogTarget::File),
+    ];
+    let el_explicit = first_target(el_flags.clone(), el_env.clone(), [None, None]);
+    let el_stated = first_target(el_flags, el_env, el_cfg);
+
+    // Rule 1: once any slot is stated by flag or environment variable, every
+    // slot that was not stays silent. Config and detection free-mix on every
+    // slot otherwise, which is why the fallthrough below still resolves each
+    // one independently through its full ladder.
+    let any_explicit = bn_explicit.is_some() || vc_explicit.is_some() || el_explicit.is_some();
+    let (mut bn, mut vc, mut el) = if any_explicit {
+        (bn_explicit, vc_explicit, el_explicit)
+    } else {
+        (
             bn_stated
                 .or_else(|| inputs.detected_bn.map(LogTarget::Container))
                 // Rule 2's per-slot half. A bare-metal beacon node runs under
@@ -314,23 +352,34 @@ pub fn resolve_log_sources(inputs: SourceInputs) -> LogSources {
                         .then(|| LogTarget::File(PathBuf::from(DEFAULT_TEKU_LOG)))
                 }),
             vc_stated.or_else(|| inputs.detected_vc.map(LogTarget::Container)),
-        ),
+            // No detection and no default: Besu writes no file unless told
+            // to, so there is nothing to guess.
+            el_stated,
+        )
     };
 
-    // Rule 2: with nothing resolved at all, the hardcoded path answers anyway,
-    // so the operator gets "log file not found: <path>" rather than silence.
-    if bn.is_none() && vc.is_none() {
+    // Rule 2: with no consensus source resolved and nothing named, the
+    // hardcoded path answers anyway, so the operator gets "log file not
+    // found: <path>" rather than silence. An EL that is only configured does
+    // not stop it; one named by flag or variable is rule 1's to answer.
+    if bn.is_none() && vc.is_none() && !any_explicit {
         bn = Some(LogTarget::File(PathBuf::from(DEFAULT_TEKU_LOG)));
     }
 
-    // Rule 3.
-    match inputs.select {
-        Some(Source::Bn) => vc = None,
-        Some(Source::Vc) => bn = None,
-        None => {}
+    // Rule 3: a selector keeps its own slot and clears both of the others.
+    if let Some(keep) = inputs.select {
+        if keep != Source::Bn {
+            bn = None;
+        }
+        if keep != Source::Vc {
+            vc = None;
+        }
+        if keep != Source::El {
+            el = None;
+        }
     }
 
-    LogSources { bn, vc }
+    LogSources { bn, vc, el }
 }
 
 /// The first target present, tier by tier, container before file within a
@@ -477,6 +526,7 @@ pub(crate) fn slot_target(sources: &LogSources, source: Source) -> Option<&LogTa
     match source {
         Source::Bn => sources.bn.as_ref(),
         Source::Vc => sources.vc.as_ref(),
+        Source::El => sources.el.as_ref(),
     }
 }
 
@@ -944,6 +994,36 @@ mod tests {
         assert!(lines[2].starts_with("[vc] "), "{:?}", lines[2]);
     }
 
+    /// The third slot tags the same way: `[el]`, beside `[bn]` and `[vc]`.
+    #[test]
+    fn three_sources_tag_each_line_with_its_own_slot() {
+        let out = emit(
+            vec![
+                record(
+                    Source::Bn,
+                    0,
+                    vec!["2026-09-14 01:16:54.217 INFO  - bn".to_string()],
+                ),
+                record(
+                    Source::Vc,
+                    1,
+                    vec!["2026-09-14 01:16:54.218 INFO  - vc".to_string()],
+                ),
+                record(
+                    Source::El,
+                    2,
+                    vec!["2026-09-14 01:16:54.219 INFO  - el".to_string()],
+                ),
+            ],
+            &[Source::Bn, Source::Vc, Source::El],
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("[bn] "), "{:?}", lines[0]);
+        assert!(lines[1].starts_with("[vc] "), "{:?}", lines[1]);
+        assert!(lines[2].starts_with("[el] "), "{:?}", lines[2]);
+    }
+
     #[test]
     fn stops_emitting_once_the_buffer_cap_is_reached() {
         let mut out = Vec::new();
@@ -1259,6 +1339,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::File(missing)),
             vc: None,
+            el: None,
         };
         let code = run_logs(sources, 500, None);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
@@ -1269,6 +1350,7 @@ mod tests {
         let sources = LogSources {
             bn: Some(LogTarget::Container("bn-c".into())),
             vc: Some(LogTarget::Container("vc-c".into())),
+            el: None,
         };
         assert_eq!(
             slot_target(&sources, Source::Bn),
@@ -1291,6 +1373,7 @@ mod tests {
         let sources = LogSources {
             bn: None,
             vc: Some(LogTarget::Container("rocketpool_validator".into())),
+            el: None,
         };
         assert_eq!(sources.active(), vec![Source::Vc]);
         assert_eq!(
@@ -1305,7 +1388,11 @@ mod tests {
     /// rejects first with a message naming the slot.
     #[test]
     fn run_logs_fails_when_no_source_resolved() {
-        let sources = LogSources { bn: None, vc: None };
+        let sources = LogSources {
+            bn: None,
+            vc: None,
+            el: None,
+        };
         let code = run_logs(sources, 500, None);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
@@ -1324,6 +1411,12 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: None,
             default_log_present: false,
@@ -1611,11 +1704,240 @@ mod tests {
         });
         assert_eq!(both.active(), vec![Source::Bn, Source::Vc]);
 
+        let all = LogSources {
+            bn: Some(LogTarget::Container("c".into())),
+            vc: Some(LogTarget::Container("v".into())),
+            el: Some(LogTarget::Container("e".into())),
+        };
+        assert_eq!(
+            all.active(),
+            vec![Source::Bn, Source::Vc, Source::El],
+            "el last, so it loses a tie on equal stamps"
+        );
+
         let one = resolve_log_sources(SourceInputs {
             container_flag: Some("c".into()),
             ..inputs()
         });
         assert_eq!(one.active(), vec![Source::Bn]);
+    }
+
+    fn el_file(p: &str) -> Option<LogTarget> {
+        Some(LogTarget::File(PathBuf::from(p)))
+    }
+
+    fn el_container(c: &str) -> Option<LogTarget> {
+        Some(LogTarget::Container(c.into()))
+    }
+
+    /// The EL ladder: flag beats environment beats config, container before
+    /// file within a tier. Every tier on its own reaches the slot.
+    #[test]
+    fn the_el_slot_resolves_from_each_tier() {
+        let cases = [
+            (
+                SourceInputs {
+                    el_container_flag: Some("f".into()),
+                    ..inputs()
+                },
+                el_container("f"),
+            ),
+            (
+                SourceInputs {
+                    el_logs_file_flag: Some(PathBuf::from("/f.log")),
+                    ..inputs()
+                },
+                el_file("/f.log"),
+            ),
+            (
+                SourceInputs {
+                    el_container_env: Some("e".into()),
+                    ..inputs()
+                },
+                el_container("e"),
+            ),
+            (
+                SourceInputs {
+                    el_logs_file_env: Some("/e.log".into()),
+                    ..inputs()
+                },
+                el_file("/e.log"),
+            ),
+            (
+                SourceInputs {
+                    el_container_cfg: Some("c".into()),
+                    ..inputs()
+                },
+                el_container("c"),
+            ),
+            (
+                SourceInputs {
+                    el_logs_file_cfg: Some(PathBuf::from("/c.log")),
+                    ..inputs()
+                },
+                el_file("/c.log"),
+            ),
+        ];
+        for (given, want) in cases {
+            assert_eq!(resolve_log_sources(given).el, want);
+        }
+    }
+
+    #[test]
+    fn the_el_ladder_orders_tiers_and_puts_a_container_first() {
+        let flag_wins = resolve_log_sources(SourceInputs {
+            el_logs_file_flag: Some(PathBuf::from("/f.log")),
+            el_container_env: Some("e".into()),
+            el_container_cfg: Some("c".into()),
+            ..inputs()
+        });
+        assert_eq!(flag_wins.el, el_file("/f.log"));
+
+        let env_wins = resolve_log_sources(SourceInputs {
+            el_logs_file_env: Some("/e.log".into()),
+            el_container_cfg: Some("c".into()),
+            ..inputs()
+        });
+        assert_eq!(env_wins.el, el_file("/e.log"));
+
+        let container_beats_file = resolve_log_sources(SourceInputs {
+            el_container_cfg: Some("c".into()),
+            el_logs_file_cfg: Some(PathBuf::from("/c.log")),
+            ..inputs()
+        });
+        assert_eq!(container_beats_file.el, el_container("c"));
+    }
+
+    /// The deployment this exists for: Teku and the EL both configured, and
+    /// a validator detected beside them. Config does not gate rule 1, so all
+    /// three stream.
+    #[test]
+    fn a_configured_el_free_mixes_with_the_other_slots() {
+        let got = resolve_log_sources(SourceInputs {
+            logs_file_cfg: Some(PathBuf::from("/var/log/teku/teku.log")),
+            el_logs_file_cfg: Some(PathBuf::from("/var/log/besu/besu.log")),
+            detected_vc: Some("v".into()),
+            ..inputs()
+        });
+        assert_eq!(got.bn, el_file("/var/log/teku/teku.log"));
+        assert_eq!(got.vc, el_container("v"));
+        assert_eq!(got.el, el_file("/var/log/besu/besu.log"));
+    }
+
+    /// Rule 1 with E = {el}: naming the EL by flag yields the EL only, and
+    /// the configured and detected consensus sources stay silent.
+    #[test]
+    fn naming_only_the_el_yields_only_the_el() {
+        let got = resolve_log_sources(SourceInputs {
+            el_container_flag: Some("besu".into()),
+            logs_file_cfg: Some(PathBuf::from("/var/log/teku/teku.log")),
+            detected_bn: Some("c".into()),
+            detected_vc: Some("v".into()),
+            default_log_present: true,
+            ..inputs()
+        });
+        assert_eq!(got.bn, None);
+        assert_eq!(got.vc, None);
+        assert_eq!(got.el, el_container("besu"));
+
+        let by_env = resolve_log_sources(SourceInputs {
+            el_logs_file_env: Some("/e.log".into()),
+            container_cfg: Some("c".into()),
+            ..inputs()
+        });
+        assert_eq!(by_env.bn, None, "an environment variable counts too");
+        assert_eq!(by_env.el, el_file("/e.log"));
+    }
+
+    /// Rule 1 with E = {bn}: a configured EL stays silent.
+    #[test]
+    fn naming_only_the_bn_hides_a_configured_el() {
+        let got = resolve_log_sources(SourceInputs {
+            container_flag: Some("c".into()),
+            el_logs_file_cfg: Some(PathBuf::from("/var/log/besu/besu.log")),
+            ..inputs()
+        });
+        assert_eq!(got.bn, el_container("c"));
+        assert_eq!(got.el, None);
+    }
+
+    /// Rule 1 with E = {vc, el}: both named slots resolve, the configured bn
+    /// does not.
+    #[test]
+    fn naming_the_vc_and_the_el_yields_those_two() {
+        let got = resolve_log_sources(SourceInputs {
+            vc_container_flag: Some("v".into()),
+            el_container_env: Some("e".into()),
+            logs_file_cfg: Some(PathBuf::from("/var/log/teku/teku.log")),
+            detected_bn: Some("c".into()),
+            ..inputs()
+        });
+        assert_eq!(got.bn, None);
+        assert_eq!(got.vc, el_container("v"));
+        assert_eq!(got.el, el_container("e"));
+    }
+
+    /// Rule 2: with only an EL configured and no consensus source found, the
+    /// hardcoded Teku path still answers, so the operator hears that Teku's
+    /// log is missing beside the EL stream.
+    #[test]
+    fn a_configured_el_alone_still_brings_the_teku_default() {
+        let got = resolve_log_sources(SourceInputs {
+            el_logs_file_cfg: Some(PathBuf::from("/var/log/besu/besu.log")),
+            ..inputs()
+        });
+        assert_eq!(got.bn, el_file(DEFAULT_TEKU_LOG));
+        assert_eq!(got.el, el_file("/var/log/besu/besu.log"));
+    }
+
+    /// Rule 2's other half: an EL named by flag is rule 1's E, and the
+    /// default must not bring Teku back past it.
+    #[test]
+    fn a_named_el_does_not_bring_the_teku_default() {
+        let got = resolve_log_sources(SourceInputs {
+            el_logs_file_flag: Some(PathBuf::from("/var/log/besu/besu.log")),
+            ..inputs()
+        });
+        assert_eq!(got.bn, None);
+        assert_eq!(got.vc, None);
+        assert_eq!(got.el, el_file("/var/log/besu/besu.log"));
+    }
+
+    /// Rule 3: each selector clears both other slots. With the two-slot
+    /// arms `--bn` kept the EL.
+    #[test]
+    fn the_bn_and_vc_selectors_drop_a_configured_el() {
+        let bn = resolve_log_sources(SourceInputs {
+            logs_file_cfg: Some(PathBuf::from("/var/log/teku/teku.log")),
+            el_logs_file_cfg: Some(PathBuf::from("/var/log/besu/besu.log")),
+            select: Some(Source::Bn),
+            ..inputs()
+        });
+        assert_eq!(bn.bn, el_file("/var/log/teku/teku.log"));
+        assert_eq!(bn.el, None);
+
+        let vc = resolve_log_sources(SourceInputs {
+            detected_vc: Some("v".into()),
+            el_logs_file_cfg: Some(PathBuf::from("/var/log/besu/besu.log")),
+            select: Some(Source::Vc),
+            ..inputs()
+        });
+        assert_eq!(vc.vc, el_container("v"));
+        assert_eq!(vc.el, None);
+    }
+
+    #[test]
+    fn the_el_selector_drops_both_consensus_slots() {
+        let got = resolve_log_sources(SourceInputs {
+            logs_file_cfg: Some(PathBuf::from("/var/log/teku/teku.log")),
+            detected_vc: Some("v".into()),
+            el_container_cfg: Some("besu".into()),
+            select: Some(Source::El),
+            ..inputs()
+        });
+        assert_eq!(got.bn, None);
+        assert_eq!(got.vc, None);
+        assert_eq!(got.el, el_container("besu"));
     }
 
     /// The two config rungs sit below both environment variables.

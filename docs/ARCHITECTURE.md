@@ -18,8 +18,13 @@ building, the local gate and shipping.
   `/eth/v1/validator/duties/*` client methods that backed it. New Beacon API
   work lands as a top-level command that answers a question an operator
   actually asks, not as a nested passthrough of an endpoint.
-- **Execution-client log support was removed** - see issue #3. `logs` takes a
-  path or a container and colorizes Teku output; it is not a general log tailer.
+- **`logs` reads the execution client's log beside Teku's, and nothing more
+  general than that** - see issue #3. It was removed once and came back when
+  real nodes showed that Besu writes the same pipe layout as Teku's log file,
+  so colour and ordering came free. The EL slot has no detection and no
+  default path, and `dump-logs` does not read it (`redact.rs` is tuned for
+  Teku, and Besu lines carry enodes and peer IDs). `logs` is still not a
+  general log tailer: other ELs' lines pass through sanitized and unordered.
 - **`log-level` is the only mutating command.** Everything else is read-only.
   A new command that writes to the node is a decision, not a detail.
 
@@ -149,7 +154,7 @@ itself precisely so that ordering is testable.
 
 The config is loaded once by `run()` **before dispatch**, so a malformed
 file fails every command including `about` and `update`, which read none of
-the eleven keys: the file being broken is a fact about the installation rather
+the thirteen keys: the file being broken is a fact about the installation rather
 than about one command, and reporting it from whichever command the operator
 runs first is the shortest path to fixing it. That failure prints directly
 and does **not** go through `exit_for_api`, whose `--stack` hint would point
@@ -576,7 +581,7 @@ own time.
 
 ## `merge.rs`
 
-Ordering two log sources into one timeline. Pure: no threads, no IO, no clock
+Ordering several log sources into one timeline. Pure: no threads, no IO, no clock
 of its own - every instant arrives as a parameter. `logs.rs` owns the threads
 that feed it.
 
@@ -636,7 +641,13 @@ ordering the operator can explain, so the estimate now feeds one thing only:
 
 `as_zone_offset` is the bar for reporting: at least fifteen minutes, and within
 a second of a multiple of one, which every real timezone is and a stale source
-is only by coincidence. Below it is delivery jitter. Above it, `take_skew_note`
+is only by coincidence. Below it is delivery jitter. **Only the sources that
+have produced a stamp are judged, and it takes two.** A source that never
+yields one - an execution client whose layout is not parsed - used to switch
+the note off for the whole session, because one `None` offset returned early.
+The note names the source with the smallest offset as ahead of the one with
+the largest; "any offset but the smallest" would have named the silent one.
+Above the bar, `take_skew_note`
 hands `logs.rs` and `dump.rs` a single line naming both processes, the size of
 the disagreement and the `%d{ISO8601}{UTC}` that fixes it - written into the
 output rather than to a stderr the pager paints over.
@@ -690,8 +701,9 @@ together and hid it; beside a dated source every time-only line sorted last.
 defensively - that would cost time on every record and, worse, would mask a
 `RecordBuilder` that stopped clamping, making the invariant untestable.
 
-Ties break toward the source declared first, so output is stable run to run
-and a dump diffs against itself.
+Ties break toward the source declared first (`bn`, `vc`, `el`, the order
+`LogSources::active` lists them), so output is stable run to run and a dump
+diffs against itself.
 
 ## `logs.rs`
 
@@ -707,13 +719,16 @@ the subtlest process-lifetime code in the tree; that lifetime is only
 intelligible next to the emitter and `MAX_BUFFER_BYTES`, which is this file.
 `cli.rs` keeps only the parsing.
 
-### Two ladders, three rules
+### Three ladders, three rules
 
 `resolve_log_sources` resolves one source per process into
-`LogSources { bn, vc }`. Each slot runs the same seven-level ladder the single
-source used to: the flag or positional path beats the environment variable,
-which beats the config file, which beats `docker ps` detection, which beats
-the hardcoded default; within a tier, naming a container beats naming a file.
+`LogSources { bn, vc, el }`. The bn and vc slots run the same seven-level
+ladder the single source used to: the flag or positional path beats the
+environment variable, which beats the config file, which beats `docker ps`
+detection, which beats the hardcoded default; within a tier, naming a
+container beats naming a file. The el slot runs the same ladder cut off below
+the config file: nothing detects an EL container, and Besu writes no log file
+by default, so there is no path to fall back to.
 
 The principle is flags beat environment beats config beats detection beats
 hardcoded default. Config sits below the environment because a variable is
@@ -726,8 +741,9 @@ path doesn't exist on a Docker host.
 
 Three rules sit on top, and each stops a specific wrong answer:
 
-1. **Naming one side by flag or environment variable yields that side only.**
-   Without it, `tekops logs --container rocketpool_validator` would start
+1. **Naming any slot by flag or environment variable yields the named slots
+   only.** Let E be the slots so named; if E is non-empty, every slot outside
+   it is empty. Without it, `tekops logs --container rocketpool_validator` would start
    printing a second stream on any host where detection also found a consensus
    container - a silent change to what an existing command prints. **The
    config file deliberately does not count here.** A flag or a variable is
@@ -736,6 +752,9 @@ Three rules sit on top, and each stops a specific wrong answer:
    bare-metal beacon node with `logs_file` configured, beside a Rocket Pool
    validator container - would silently show one stream and never the
    validator, with no flags set and nothing in the output to say so.
+   Environment variables count for the EL as they do for `vc`, so an exported
+   `TEKOPS_CONTAINER` hides a configured EL; one rule beats an EL exception,
+   and `check_selection` says so when `--el` then finds nothing.
 2. **The hardcoded default answers the bn slot when that file is actually
    there**, and otherwise only as a whole-command last resort. A bare-metal
    beacon node runs under no container, so `detect_stack` cannot see it: on a
@@ -743,13 +762,19 @@ Three rules sit on top, and each stops a specific wrong answer:
    file has nothing that can fill the bn slot except the path existing. The
    existence gate is what still spares a pure Rocket Pool node a "file not
    found" for a path it never had, and the whole-command fallback is what keeps
-   that message printing when nothing resolved at all. `cli.rs` does the read
+   that message printing when nothing resolved at all. That fallback fires
+   only when neither consensus slot resolved **and** E is empty: without the
+   second condition `--el-logs-file x` would bring Teku back and break rule 1.
+   An EL that is only configured leaves E empty, so the operator still hears
+   that Teku's log is missing, beside the EL stream. `cli.rs` does the read
    (`default_teku_log_present`) and passes the answer in, like every other
    input. Without the per-slot half, `tekops logs` on a separated deployment
    printed the validator alone and `tekops logs --bn` failed outright.
-3. **`--bn`/`--vc` filter after both ladders run.** They name nothing, so they
-   cannot interact with rule 1. Because rule 2 runs before rule 3, a selector
-   can legitimately leave both slots empty; `cli::check_selection` catches that
+3. **`--bn`/`--vc`/`--el` filter after the ladders run, and each clears both
+   other slots.** The two-slot version cleared one, which would have let
+   `--bn` show the EL. They name nothing, so they cannot interact with rule 1.
+   Because rule 2 runs before rule 3, a selector can legitimately leave every
+   slot empty; `cli::check_selection` catches that
    and names the missing process rather than opening a default path or
    presenting an empty session.
 
@@ -759,9 +784,12 @@ whole ladder is testable with no environment races and no Docker installed.
 `cli::needs_detection` is this ladder's logical negation, and since the split
 the negation is **per-slot**: detection is skippable only when both slots are
 answered. A configured beacon node alone must not suppress the spawn, because
-the same `docker ps` is what finds the validator container beside it.
+the same `docker ps` is what finds the validator container beside it. The el
+slot never reads detection, so it has no clause there; `--el-logs-file x`
+still pays for a `docker ps` that rule 1 then discards, as `--vc-container`
+already does.
 
-### One emitter, two producers
+### One emitter, one producer per source
 
 `run_logs` spawns one producer per resolved source, gives each a reader thread
 feeding a shared `Merger`, and runs a single emitter thread writing the merged
@@ -787,7 +815,7 @@ records EOF, so only a panicking one strictly needs the flag - but without it
 the join would hang on a thread that never returns, with the terminal already
 handed back.
 
-`emit_records` tags a line `[bn]`/`[vc]` **only when more than one source is
+`emit_records` tags a line `[bn]`/`[vc]`/`[el]` **only when more than one source is
 active**, so a single-source session's bytes are exactly what they were before
 any of this existed. Continuation lines are tagged too: a stack trace whose
 second line lost its tag would read as the other process's output.
@@ -808,7 +836,7 @@ merger and `emit_records` into the temp buffer like any other, so they count
 toward `MAX_BUFFER_BYTES` and are searchable from the start of the session -
 at a few hundred bytes per Teku line, even a large `-n` is nowhere near the
 cap. **`-n` is per source**: on a separated deployment it is the last N lines
-of each, merged, so a two-source session buffers up to twice as much.
+of each, merged, so a three-source session buffers up to three times as much.
 
 ### Streaming and the buffer cap
 
@@ -826,7 +854,7 @@ Hitting the cap emits an in-band notice and returns `Ok`, since the session
 still works as scrollback.
 
 **The running byte count is carried across calls**, because the cap bounds the
-session and not one batch. With two producers that is the whole point: a cap
+session and not one batch. With several producers that is the whole point: a cap
 applied per batch, or per producer, would silently stop bounding the thing it
 names.
 
@@ -950,6 +978,10 @@ in any version of this code, since it is a separate PID. Quitting via `less`
 Split the way `logfmt.rs` and `host.rs` are: `render_dump`, `format_utc` and
 `default_filename` are pure and hold every formatting decision, and
 `run_dump` holds all the I/O.
+
+It never reads the execution client: `cli.rs` passes `None` for every el input,
+so `LogSources::el` is always empty here. `redact.rs` is tuned for Teku, and
+Besu lines carry enode URLs, IPs and peer IDs that `--gist` would upload.
 
 Four things are load-bearing:
 
@@ -1387,7 +1419,7 @@ are pure and take every input as a parameter, so the whole surface is
 testable with no environment races and no files on disk; `load` is the only
 function here that touches a filesystem.
 
-The file carries exactly the eleven settings that already have `$TEKOPS_*`
+The file carries exactly the thirteen settings that already have `$TEKOPS_*`
 variables, and nothing else. Every key is a variable is a flag, which is
 the one sentence that makes the feature explainable. Per-command defaults
 (`lines`, `json`) are deliberately absent: they have no variable, so they
@@ -1420,6 +1452,9 @@ pins that the key keeps parsing; `cli.rs`'s
 meaning it resolves to now. `doctor`'s "metrics layout" check (see the
 `doctor.rs` entry) is what catches an operator who set this key under its
 old meaning and never moved it.
+
+`tz` made eleven, and the execution client's log source made thirteen
+(`el_container`, `el_logs_file`), named to match the `vc` pair beside them.
 
 **`tz` is the one key `parse` does not fully check.** It stays a `String`,
 because resolving a zone name reads the host's tzdb and `parse` is pure, so

@@ -146,12 +146,21 @@ enum Commands {
         /// Log file the validator client writes (or $TEKOPS_VC_LOGS_FILE)
         #[arg(long)]
         vc_logs_file: Option<PathBuf>,
+        /// Docker container the execution client logs to (or $TEKOPS_EL_CONTAINER)
+        #[arg(long, conflicts_with = "el_logs_file")]
+        el_container: Option<String>,
+        /// Log file the execution client writes (or $TEKOPS_EL_LOGS_FILE)
+        #[arg(long)]
+        el_logs_file: Option<PathBuf>,
         /// Show only the beacon node's log
-        #[arg(long, conflicts_with = "vc")]
+        #[arg(long, conflicts_with_all = ["vc", "el"])]
         bn: bool,
         /// Show only the validator client's log
-        #[arg(long)]
+        #[arg(long, conflicts_with = "el")]
         vc: bool,
+        /// Show only the execution client's log
+        #[arg(long)]
+        el: bool,
         /// Deployment to narrow container detection to (or $TEKOPS_STACK)
         #[arg(long)]
         stack: Option<Stack>,
@@ -306,7 +315,7 @@ pub fn run() -> ExitCode {
     // a broken file is reported by whichever command the operator runs first.
     // "The config file is broken" is a fact about the installation rather than
     // about one command, so `about` and `update` fail on it too even though
-    // neither reads any of the six keys. The alternative, loading lazily per
+    // neither reads any of the thirteen keys. The alternative, loading lazily per
     // command, makes the same typo invisible until it is maximally confusing.
     //
     // This does not go through `exit_for_api`: its `--stack` hint points at
@@ -331,8 +340,11 @@ pub fn run() -> ExitCode {
             container,
             vc_container,
             vc_logs_file,
+            el_container,
+            el_logs_file,
             bn,
             vc,
+            el,
             stack,
             tz,
         } => {
@@ -354,6 +366,8 @@ pub fn run() -> ExitCode {
             let logs_file_env = env::var("TEKOPS_LOGS_FILE").ok();
             let vc_container_env = env::var("TEKOPS_VC_CONTAINER").ok();
             let vc_logs_file_env = env::var("TEKOPS_VC_LOGS_FILE").ok();
+            let el_container_env = env::var("TEKOPS_EL_CONTAINER").ok();
+            let el_logs_file_env = env::var("TEKOPS_EL_LOGS_FILE").ok();
             let only = resolve_stack(stack, env::var("TEKOPS_STACK").ok(), cfg_stack);
             // One `docker ps`, read for both roles - the same shape
             // `doctor_probe_config` uses. `logs` reads both slots, so it
@@ -381,7 +395,20 @@ pub fn run() -> ExitCode {
                 .and_then(|ps| detect_validator_or_note(ps, only))
                 .map(|(_, name)| name);
 
-            let select = selector(bn, vc);
+            let select = selector(bn, vc, el);
+            // Whether rule 1 hid a configured EL: a flag or variable named
+            // another source while the config file names an EL. Read before
+            // the inputs move into `SourceInputs`.
+            let el_configured = cfg.el_container.is_some() || cfg.el_logs_file.is_some();
+            let el_hidden = el_configured
+                && (path.is_some()
+                    || container.is_some()
+                    || vc_container.is_some()
+                    || vc_logs_file.is_some()
+                    || container_env.is_some()
+                    || logs_file_env.is_some()
+                    || vc_container_env.is_some()
+                    || vc_logs_file_env.is_some());
             let sources = crate::logs::resolve_log_sources(crate::logs::SourceInputs {
                 path,
                 container_flag: container,
@@ -395,12 +422,18 @@ pub fn run() -> ExitCode {
                 logs_file_cfg: cfg.logs_file.clone(),
                 vc_container_cfg: cfg.vc_container.clone(),
                 vc_logs_file_cfg: cfg.vc_logs_file.clone(),
+                el_container_flag: el_container,
+                el_logs_file_flag: el_logs_file,
+                el_container_env,
+                el_logs_file_env,
+                el_container_cfg: cfg.el_container.clone(),
+                el_logs_file_cfg: cfg.el_logs_file.clone(),
                 detected_bn,
                 detected_vc,
                 default_log_present: default_teku_log_present(),
                 select,
             });
-            if let Err(e) = check_selection(&sources, select) {
+            if let Err(e) = check_selection(&sources, select, el_hidden) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -466,7 +499,8 @@ pub fn run() -> ExitCode {
             let resolved_stack = given_stack
                 .or(detected.as_ref().map(|(s, _)| *s))
                 .or(detected_vc.as_ref().map(|(s, _)| *s));
-            let select = selector(bn, vc);
+            // `dump-logs` has no `--el`: `redact.rs` is tuned for Teku.
+            let select = selector(bn, vc, false);
             let sources = crate::logs::resolve_log_sources(crate::logs::SourceInputs {
                 path,
                 container_flag: container,
@@ -480,12 +514,19 @@ pub fn run() -> ExitCode {
                 logs_file_cfg: cfg.logs_file.clone(),
                 vc_container_cfg: cfg.vc_container.clone(),
                 vc_logs_file_cfg: cfg.vc_logs_file.clone(),
+                // No EL source here - see `dump.rs`.
+                el_container_flag: None,
+                el_logs_file_flag: None,
+                el_container_env: None,
+                el_logs_file_env: None,
+                el_container_cfg: None,
+                el_logs_file_cfg: None,
                 detected_bn: detected.as_ref().map(|(_, name)| name.clone()),
                 detected_vc: detected_vc.map(|(_, name)| name),
                 default_log_present: default_teku_log_present(),
                 select,
             });
-            if let Err(e) = check_selection(&sources, select) {
+            if let Err(e) = check_selection(&sources, select, false) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -1100,13 +1141,23 @@ fn needs_detection(
     !(bn_answered && vc_answered)
 }
 
-/// `--bn` / `--vc` as a selector. Clap has already rejected both at once.
-fn selector(bn: bool, vc: bool) -> Option<Source> {
-    match (bn, vc) {
-        (true, _) => Some(Source::Bn),
-        (_, true) => Some(Source::Vc),
+/// `--bn` / `--vc` / `--el` as a selector. Clap has already rejected any two
+/// at once.
+fn selector(bn: bool, vc: bool, el: bool) -> Option<Source> {
+    match (bn, vc, el) {
+        (true, _, _) => Some(Source::Bn),
+        (_, true, _) => Some(Source::Vc),
+        (_, _, true) => Some(Source::El),
         _ => None,
     }
+}
+
+/// The one filesystem read behind `SourceInputs::default_log_present`.
+///
+/// Here rather than in `resolve_log_sources` so the precedence ladder stays a
+/// pure function of its inputs - the same split every other tier already has.
+fn default_teku_log_present() -> bool {
+    Path::new(crate::logs::DEFAULT_TEKU_LOG).exists()
 }
 
 /// Asking for a process that has no log source is a question tekops should
@@ -1120,38 +1171,47 @@ fn selector(bn: bool, vc: bool) -> Option<Source> {
 /// `run_logs` falls back to would be true but unhelpful in that case: the
 /// operator named a process, so the message names it back and says what would
 /// fix it, rather than a blank session that looks like a quiet node.
-/// The one filesystem read behind `SourceInputs::default_log_present`.
 ///
-/// Here rather than in `resolve_log_sources` so the precedence ladder stays a
-/// pure function of its inputs - the same split every other tier already has.
-fn default_teku_log_present() -> bool {
-    Path::new(crate::logs::DEFAULT_TEKU_LOG).exists()
-}
-
+/// The EL has no detection and no default, so its message says where one is
+/// set. `el_hidden` is whether a flag or `TEKOPS_*` variable named another
+/// slot while the config file names an EL: rule 1 then hides it, which
+/// without the extra clause reads as the config file being ignored. Passed
+/// in rather than read, so this stays pure.
 fn check_selection(
     sources: &crate::logs::LogSources,
     select: Option<Source>,
+    el_hidden: bool,
 ) -> Result<(), String> {
     let missing = match select {
         Some(Source::Bn) => sources.bn.is_none(),
         Some(Source::Vc) => sources.vc.is_none(),
+        Some(Source::El) => sources.el.is_none(),
         None => false,
     };
-    if missing {
-        let tag = select
-            .expect("missing is only set when a slot was selected")
-            .tag();
-        // Interpolating `--{tag}-container` would print `--bn-container`,
-        // which does not exist: the beacon node's flags are the unprefixed
-        // `--container` and the positional path, not a `bn`-prefixed pair.
-        let hint = match select {
-            Some(Source::Bn) => "name one with --container or a path argument",
-            Some(Source::Vc) => "name one with --vc-container or --vc-logs-file",
-            None => unreachable!("missing is only set when a slot was selected"),
-        };
-        return Err(format!("no {tag} log source found; {hint}"));
+    if !missing {
+        return Ok(());
     }
-    Ok(())
+    let tag = select
+        .expect("missing is only set when a slot was selected")
+        .tag();
+    // Interpolating `--{tag}-container` would print `--bn-container`,
+    // which does not exist: the beacon node's flags are the unprefixed
+    // `--container` and the positional path, not a `bn`-prefixed pair.
+    let hint = match select {
+        Some(Source::Bn) => "name one with --container or a path argument",
+        Some(Source::Vc) => "name one with --vc-container or --vc-logs-file",
+        Some(Source::El) => {
+            "set el_container or el_logs_file in the config file, or name one with \
+             --el-container or --el-logs-file"
+        }
+        None => unreachable!("missing is only set when a slot was selected"),
+    };
+    let hidden = if select == Some(Source::El) && el_hidden {
+        " (a flag or TEKOPS_* variable naming another source hides the configured one)"
+    } else {
+        ""
+    };
+    Err(format!("no {tag} log source found; {hint}{hidden}"))
 }
 
 /// Generic over the error type so `UpdateError` shares the exit path with
@@ -3020,6 +3080,116 @@ mod tests {
         assert!(Cli::try_parse_from(["tekops", "logs", "--bn", "--vc"]).is_err());
     }
 
+    /// `--el` joins the selectors, and is exclusive with both of them.
+    #[test]
+    fn the_el_selector_cannot_be_combined_with_another() {
+        assert!(Cli::try_parse_from(["tekops", "logs", "--el", "--bn"]).is_err());
+        assert!(Cli::try_parse_from(["tekops", "logs", "--el", "--vc"]).is_err());
+        assert!(Cli::try_parse_from(["tekops", "logs", "--el"]).is_ok());
+    }
+
+    #[test]
+    fn logs_accepts_the_execution_client_source_flags() {
+        let cli =
+            Cli::try_parse_from(["tekops", "logs", "--el-container", "eth-docker-execution-1"])
+                .unwrap();
+        match cli.command {
+            Commands::Logs { el_container, .. } => {
+                assert_eq!(el_container.as_deref(), Some("eth-docker-execution-1"))
+            }
+            _ => panic!("expected a Logs command"),
+        }
+        let cli =
+            Cli::try_parse_from(["tekops", "logs", "--el-logs-file", "/var/log/besu/besu.log"])
+                .unwrap();
+        match cli.command {
+            Commands::Logs { el_logs_file, .. } => {
+                assert_eq!(el_logs_file, Some(PathBuf::from("/var/log/besu/besu.log")))
+            }
+            _ => panic!("expected a Logs command"),
+        }
+    }
+
+    #[test]
+    fn the_execution_client_container_and_file_flags_conflict() {
+        assert!(Cli::try_parse_from([
+            "tekops",
+            "logs",
+            "--el-container",
+            "c",
+            "--el-logs-file",
+            "/x.log"
+        ])
+        .is_err());
+    }
+
+    /// `dump-logs` takes no EL source: `redact.rs` is tuned for Teku, and
+    /// Besu lines carry enode URLs and peer IDs that `--gist` would upload.
+    #[test]
+    fn dump_logs_takes_no_execution_client_flags() {
+        assert!(Cli::try_parse_from(["tekops", "dump-logs", "--el"]).is_err());
+        assert!(Cli::try_parse_from(["tekops", "dump-logs", "--el-container", "c"]).is_err());
+        assert!(Cli::try_parse_from(["tekops", "dump-logs", "--el-logs-file", "/x"]).is_err());
+    }
+
+    /// `--el` with nothing resolved says where an EL source is set, since
+    /// there is no detection or default to fall back on.
+    #[test]
+    fn selecting_the_el_with_no_source_says_how_to_set_one() {
+        let none = crate::logs::LogSources {
+            bn: None,
+            vc: None,
+            el: None,
+        };
+        let err = check_selection(&none, Some(Source::El), false).unwrap_err();
+        assert_eq!(
+            err,
+            "no el log source found; set el_container or el_logs_file in the config \
+             file, or name one with --el-container or --el-logs-file"
+        );
+    }
+
+    /// An exported `TEKOPS_CONTAINER` (or any flag naming another slot) hides a
+    /// configured EL under rule 1, and the message has to say so or it reads
+    /// as if the config file were being ignored.
+    #[test]
+    fn selecting_the_el_hidden_by_another_named_source_says_why() {
+        let sources = crate::logs::resolve_log_sources(crate::logs::SourceInputs {
+            path: None,
+            container_flag: None,
+            vc_container_flag: None,
+            vc_logs_file_flag: None,
+            container_env: Some("eth-docker-consensus-1".into()),
+            logs_file_env: None,
+            vc_container_env: None,
+            vc_logs_file_env: None,
+            container_cfg: None,
+            logs_file_cfg: None,
+            vc_container_cfg: None,
+            vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: Some("eth-docker-execution-1".into()),
+            el_logs_file_cfg: None,
+            detected_bn: None,
+            detected_vc: None,
+            default_log_present: false,
+            select: Some(Source::El),
+        });
+        assert_eq!(sources.el, None, "rule 1 hides the configured EL");
+
+        let err = check_selection(&sources, Some(Source::El), true).unwrap_err();
+        assert!(err.starts_with("no el log source found; "), "{err}");
+        assert!(
+            err.ends_with(
+                " (a flag or TEKOPS_* variable naming another source hides the configured one)"
+            ),
+            "{err}"
+        );
+    }
+
     #[test]
     fn logs_accepts_the_validator_source_flags() {
         let cli = Cli::try_parse_from(["tekops", "logs", "--vc-container", "rocketpool_validator"])
@@ -3056,13 +3226,14 @@ mod tests {
         let bn_only = crate::logs::LogSources {
             bn: Some(crate::logs::LogTarget::Container("c".into())),
             vc: None,
+            el: None,
         };
-        let err = check_selection(&bn_only, Some(Source::Vc)).unwrap_err();
+        let err = check_selection(&bn_only, Some(Source::Vc), false).unwrap_err();
         assert!(err.contains("vc"), "{err}");
         assert!(err.contains("--vc-container"), "{err}");
 
-        assert!(check_selection(&bn_only, Some(Source::Bn)).is_ok());
-        assert!(check_selection(&bn_only, None).is_ok());
+        assert!(check_selection(&bn_only, Some(Source::Bn), false).is_ok());
+        assert!(check_selection(&bn_only, None, false).is_ok());
     }
 
     /// The bn-slot error must not accidentally suggest a flag that does not
@@ -3073,8 +3244,9 @@ mod tests {
         let vc_only = crate::logs::LogSources {
             bn: None,
             vc: Some(crate::logs::LogTarget::Container("v".into())),
+            el: None,
         };
-        let err = check_selection(&vc_only, Some(Source::Bn)).unwrap_err();
+        let err = check_selection(&vc_only, Some(Source::Bn), false).unwrap_err();
         assert!(err.contains("bn"), "{err}");
         assert!(err.contains("--container"), "{err}");
         assert!(!err.contains("--bn-container"), "{err}");
@@ -3102,6 +3274,12 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: Some("rocketpool_validator".into()),
             // The validator-only host: no beacon node here, so nothing is at
@@ -3110,9 +3288,16 @@ mod tests {
             default_log_present: false,
             select: Some(Source::Bn),
         });
-        assert_eq!(sources, crate::logs::LogSources { bn: None, vc: None });
+        assert_eq!(
+            sources,
+            crate::logs::LogSources {
+                bn: None,
+                vc: None,
+                el: None,
+            }
+        );
 
-        let err = check_selection(&sources, Some(Source::Bn)).unwrap_err();
+        let err = check_selection(&sources, Some(Source::Bn), false).unwrap_err();
         assert!(err.contains("bn"), "{err}");
         assert!(err.contains("--container"), "{err}");
     }
@@ -3137,14 +3322,27 @@ mod tests {
             logs_file_cfg: None,
             vc_container_cfg: None,
             vc_logs_file_cfg: None,
+            el_container_flag: None,
+            el_logs_file_flag: None,
+            el_container_env: None,
+            el_logs_file_env: None,
+            el_container_cfg: None,
+            el_logs_file_cfg: None,
             detected_bn: None,
             detected_vc: None,
             default_log_present: false,
             select: Some(Source::Vc),
         });
-        assert_eq!(sources, crate::logs::LogSources { bn: None, vc: None });
+        assert_eq!(
+            sources,
+            crate::logs::LogSources {
+                bn: None,
+                vc: None,
+                el: None,
+            }
+        );
 
-        let err = check_selection(&sources, Some(Source::Vc)).unwrap_err();
+        let err = check_selection(&sources, Some(Source::Vc), false).unwrap_err();
         assert!(err.contains("vc"), "{err}");
         assert!(err.contains("--vc-container"), "{err}");
     }
